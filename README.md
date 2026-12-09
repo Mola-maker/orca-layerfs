@@ -12,6 +12,36 @@
 
 ---
 
+## Live Mobile Demo & Screenshots · 实机演示视频与截屏
+
+> Recorded live on **Android 15 · Omalauncher (Arch Linux ARM64 proot)** dispatching 4 real coding agents (`@pi`, `@agy`, `@kimi`, `@grok`) simultaneously over Apache Arrow LayerFS worktrees and the 16-shard Arrow IPC Message Bus.
+
+<p align="center">
+  <a href="https://github.com/Mola-maker/orca-layerfs/releases/download/v0.7.0/orca-layerfs-demo-v0.7.0.mp4">
+    <img src="docs/media/orca-demo.gif" alt="Orca × LayerFS-Arrow Live Mobile Demo" width="290" />
+  </a>
+  &nbsp;&nbsp;&nbsp;
+  <img src="docs/media/widget-home-tile.png" alt="Orca Hub 6x5 Pixel Home Widget" width="440" />
+</p>
+
+<p align="center">
+  <b>▶ <a href="https://github.com/Mola-maker/orca-layerfs/releases/download/v0.7.0/orca-layerfs-demo-v0.7.0.mp4">Watch Full 65s HD Demo Video (720p H.264 MP4)</a></b>
+</p>
+
+### Full-Screen Control Center Gallery · 像素风中控台实机截屏
+
+| `+ GO` Unified Composer & BYOS Preflight | `RUN` Parallel Live Sessions | `BUS` Inter-Agent Arrow IPC Feed |
+| :---: | :---: | :---: |
+| <img src="docs/media/screen-composer.png" alt="+ GO Composer" width="250" /> | <img src="docs/media/screen-run.png" alt="RUN Sessions" width="250" /> | <img src="docs/media/screen-bus.png" alt="Arrow Bus Feed" width="250" /> |
+| 9 animated brand mascots, `SUB OK` / `NO SUB · LOGIN`, LayerFS workspace & `/cmd` + `SKILL.md` palette | Real-time parallel sessions (`Kimi`, `Antigravity`, `Pi`) with live terminal tail & 1-tap `ATTACH / SAVE / PUB / CARRY` | 16-shard lock-free Arrow IPC bus (`@pi -> @kimi` DM, benchmark broadcasts, commit `HANDOFF` & DAG `PLAN`) |
+
+| `TREE` Real-Time Worktree Trajectory Graph | `TREE` Live Terminal, Append & ZSTD Store | `TREE` LRU Cache & Android-15 Agent GC |
+| :---: | :---: | :---: |
+| <img src="docs/media/screen-tree-graph.png" alt="Worktree Trajectory Graph" width="250" /> | <img src="docs/media/screen-tree-terminal.png" alt="Live Terminal & Commit Timeline" width="250" /> | <img src="docs/media/screen-cache-gc.png" alt="LRU Cache & Agent GC" width="250" /> |
+| 13-lane pixel worktree graph with live `[RUN]` pulses, branch elbows & 1-tap lane switcher | Embedded `LIVE`/`TAIL` terminal, inline `APPEND PROMPT`, per-commit `WORK`/`REVERT` & **86.3% ZSTD savings** | Bounded ARM64 LRU cache (`66%` hit rate, live event log) & `/proc` 32 phantom-process budget (`GC REAP`) |
+
+---
+
 ## Highlights · 核心特性
 
 - **Unified Multi-Agent Entry (`+ GO` Composer)** — Dispatch a single goal across up to 9 coding agents (`Claude`, `Codex`, `Kimi`, `Antigravity`, `OpenCode`, `Cursor`, `Pi`, `MiniMax`, `Grok`) in parallel isolated LayerFS worktrees, while preserving Orca slash commands (`/plan`, `/boost`, `/grill-me`, `/review`, `/test`, `/handoff`, `/revert`, `/publish`) and local `SKILL.md` directives (`/skill:<name>`).
