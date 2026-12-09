@@ -26,66 +26,99 @@ AGENT_ENV_SPECS: dict[str, dict[str, Any]] = {
         "env_var": "CLAUDE_CONFIG_DIR",
         "real_dir": "~/.claude",
         "cred_files": [".credentials.json", "credentials.json", "settings.json"],
+        "extra_home_files": ["~/.claude.json"],
+        "auth_markers": ["~/.claude/.credentials.json", "~/.claude/credentials.json"],
         "mcp_file": "settings.json",
         "mcp_format": "claude",
     },
     "codex": {
         "env_var": "CODEX_HOME",
         "real_dir": "~/.codex",
-        "cred_files": ["auth.json", "credentials.json"],
+        "cred_files": ["auth.json", "credentials.json", "config.toml"],
+        "auth_markers": ["~/.codex/auth.json"],
         "mcp_file": "config.toml",
         "mcp_format": "codex_toml",
     },
     "kimi": {
         "env_var": "KIMI_CODE_HOME",
         "real_dir": "~/.kimi-code",
-        "cred_files": ["config.json", "credentials.json", "auth.json", "token.json"],
+        "cred_files": [
+            "credentials",
+            "oauth",
+            "config.toml",
+            "tui.toml",
+            "device_id",
+            "tui-mode-prompt.json",
+            "workspace-trust",
+            "experimental-migrations.json",
+        ],
+        "auth_markers": ["~/.kimi-code/credentials", "~/.kimi-code/oauth"],
         "mcp_file": "mcp.json",
         "mcp_format": "standard_json",
     },
     "agy": {
         "env_var": "GEMINI_CLI_HOME",
         "real_dir": "~/.gemini",
-        "cred_files": ["antigravity-cli", "oauth_creds.json", "google_accounts.json"],
+        "cred_files": ["antigravity-cli", "config", "oauth_creds.json", "google_accounts.json"],
+        "auth_markers": ["~/.gemini/antigravity-cli"],
         "mcp_file": "settings.json",
         "mcp_format": "standard_json",
     },
     "opencode": {
         "env_var": "OPENCODE_CONFIG_DIR",
         "real_dir": "~/.config/opencode",
-        "cred_files": ["auth.json", "credentials.json", "opencode.json"],
+        "cred_files": ["opencode.json", "tui.json", "auth.json"],
+        "auth_markers": ["~/.local/share/opencode/auth.json", "~/.config/opencode/auth.json"],
         "mcp_file": "opencode.json",
         "mcp_format": "opencode_json",
     },
     "cursor-agent": {
         "env_var": "CURSOR_CONFIG_DIR",
         "real_dir": "~/.cursor",
-        "cred_files": ["auth.json", "cli-config.json", "credentials.json"],
+        "cred_files": ["auth.json", "cli-config.json", "agent-cli-state.json", "credentials.json"],
+        "auth_markers": ["~/.cursor/auth.json"],
         "mcp_file": "mcp.json",
         "mcp_format": "standard_json",
     },
     "pi": {
         "env_var": "PI_CODING_AGENT_DIR",
         "real_dir": "~/.pi",
-        "cred_files": ["auth.json", "models.json", "settings.json"],
+        "cred_files": ["agent", "auth.json", "models.json", "settings.json"],
+        "auth_markers": ["~/.pi/agent/auth.json", "~/.pi/auth.json"],
         "mcp_file": "mcp.json",
         "mcp_format": "standard_json",
     },
     "mcode": {
         "env_var": "MINIMAX_DATA_DIR",
         "real_dir": "~/.minimax",
-        "cred_files": ["config.json", "auth.json", "credentials.json"],
+        "cred_files": ["auth", "config.yaml", ".config-state.json", "preferences", "v2"],
+        "auth_markers": ["~/.minimax/auth", "~/.minimax/config.yaml"],
         "mcp_file": "mcp.json",
         "mcp_format": "standard_json",
     },
     "grok": {
         "env_var": "GROK_HOME",
         "real_dir": "~/.grok",
-        "cred_files": ["config.toml", "auth.json", "credentials.json"],
+        "cred_files": ["auth.json", "config.toml", "agent_id", "models_cache.json", "settings_cache.json"],
+        "auth_markers": ["~/.grok/auth.json"],
         "mcp_file": "mcp.json",
         "mcp_format": "standard_json",
     },
 }
+
+
+def has_agent_auth(agent_key: str) -> bool:
+    """Check whether this agent has existing login credentials on disk."""
+    spec = AGENT_ENV_SPECS.get(agent_key)
+    if not spec:
+        return False
+    for m in spec.get("auth_markers") or []:
+        p = Path(m).expanduser()
+        if p.is_file() and p.stat().st_size > 2:
+            return True
+        if p.is_dir() and any(p.iterdir()):
+            return True
+    return False
 
 # All env vars cleared before injecting the target agent's isolated env so sibling
 # agents' inherited variables never bleed across sessions (Magpie #522).
@@ -219,6 +252,10 @@ def prepare_session_env(
             for fname in spec["cred_files"]:
                 if _symlink_if_exists(real_dir / fname, iso_dir / fname):
                     linked_creds.append(fname)
+        for extra in spec.get("extra_home_files") or []:
+            ep = Path(extra).expanduser()
+            if _symlink_if_exists(ep, iso_dir / ep.name):
+                linked_creds.append(ep.name)
 
         # Keep agy's real ~/.gemini when agy needs its live OAuth dir, only isolate MCP for others
         # or symlink antigravity-cli folder cleanly

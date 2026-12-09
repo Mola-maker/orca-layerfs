@@ -219,6 +219,7 @@ class ArrowLayerFS:
         self.workspaces_dir = self.home / "workspaces"
         self.refs_path = self.home / "refs.json"
         self.summary_cache_path = self.home / "summary_cache.json"
+        self.commits_cache_path = self.home / "commits_cache.json"
         self.blob_index_path = self.index_dir / "blobs.arrow"
         self.commits_path = self.commits_dir / "commits.parquet"
         self.lock_path = self.home / "store.lock"
@@ -379,6 +380,33 @@ class ArrowLayerFS:
         else:
             tbl = new_tbl
         _atomic_write_parquet(self.commits_path, tbl)
+        self._refresh_commits_cache(tbl)
+
+    def _refresh_commits_cache(self, tbl: pa.Table | None = None) -> None:
+        if tbl is None:
+            if not self.commits_path.exists():
+                return
+            tbl = pq.read_table(str(self.commits_path))
+        rows = tbl.to_pylist()
+        rows.sort(key=lambda r: r["created_at_ms"])
+        # Keep up to last 200 commits in lightweight JSON cache for sub-ms HUD trajectory graph
+        compact = [
+            {
+                "id": r["commit_id"],
+                "parent": r["parent_id"],
+                "project": r["project"],
+                "branch": r["branch"],
+                "author": r["author"],
+                "msg": r["message"][:72],
+                "ts_ms": r["created_at_ms"],
+                "time": time.strftime("%H:%M:%S", time.localtime(r["created_at_ms"] / 1000.0)),
+                "added": r["added"],
+                "modified": r["modified"],
+                "deleted": r["deleted"],
+            }
+            for r in rows[-200:]
+        ]
+        _atomic_write_bytes(self.commits_cache_path, json.dumps(compact, ensure_ascii=False).encode("utf-8"))
 
     def _workspace_dir(self, project: str, branch: str) -> Path:
         return self.workspaces_dir / _slug(project) / _slug(branch)
@@ -901,8 +929,51 @@ class ArrowLayerFS:
                 raise KeyError(f"branch not found: {project}/{branch}")
             proj["branches"][branch]["head"] = commit_id
             self._write_refs(refs)
+            self._refresh_summary_cache()
         mat = self.materialize(project, branch, commit_id=commit_id)
         return {"ok": True, "project": project, "branch": branch, "commit": commit_id, "materialized": mat}
+
+    def revert(self, project: str, branch: str, commit_id: str = "") -> dict[str, Any]:
+        """Smart revert: rewind to `commit_id`, or discard dirty edits, or step back 1 parent commit."""
+        project = _valid_project(project)
+        branch = _valid_branch(branch)
+        if commit_id:
+            res = self.rewind(project, branch, commit_id)
+            res["action"] = "rewind_to_commit"
+            return res
+
+        # 1. If workspace has uncommitted changes, restore cleanly to current branch head
+        d = self.diff_workspace(project, branch)
+        if d.get("dirty", 0) > 0:
+            mat = self.materialize(project, branch)
+            return {
+                "ok": True,
+                "action": "discard_dirty",
+                "project": project,
+                "branch": branch,
+                "commit": d["head"],
+                "reverted_files": d["dirty"],
+                "materialized": mat,
+            }
+
+        # 2. Otherwise step back 1 commit to parent_id
+        refs = self._read_refs()
+        proj = refs["projects"].get(project)
+        if not proj or branch not in proj["branches"]:
+            raise KeyError(f"branch not found: {project}/{branch}")
+        cur_head = proj["branches"][branch]["head"]
+        hist = self.history(project=project, limit=200)
+        parent_id = ""
+        for r in hist:
+            if r["commit_id"] == cur_head:
+                parent_id = r.get("parent_id", "")
+                break
+        if not parent_id:
+            return {"ok": False, "error": "already at initial commit with no dirty changes", "commit": cur_head}
+        res = self.rewind(project, branch, parent_id)
+        res["action"] = "step_back_parent"
+        res["previous_head"] = cur_head
+        return res
 
     def history(self, project: str | None = None, branch: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
         if not self.commits_path.exists():

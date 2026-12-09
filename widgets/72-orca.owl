@@ -23,8 +23,10 @@ widget "orca hub" {
   state tab = "sessions"
   state launchMode = "dispatch" persist
   state runStyle = "auto" persist
-  state picked = ["claude", "codex", "kimi"] persist
+  state picked = ["agy", "kimi", "mcode", "grok"] persist
   state selProject = "" persist
+  state selBranch = ""
+  state appendDraft = ""
   state taskDraft = ""
   state busTo = "all"
   state busDraft = ""
@@ -48,6 +50,9 @@ widget "orca hub" {
   let board = h.board ?? {}
   let activeTeam = board.active_team
   let boardTasks = activeTeam != null ? (activeTeam.tasks ?? []) : []
+  let graph = h.graph ?? {}
+  let graphLanes = graph.lanes ?? []
+  let activeLane = find(graphLanes, l => l.branch == selBranch) ?? (len(graphLanes) > 1 ? graphLanes[1] : first(graphLanes))
   let workingCnt = counts.working ?? 0
   let askCnt = counts.needs_you ?? 0
   let idleCnt = counts.idle ?? 0
@@ -533,10 +538,10 @@ widget "orca hub" {
           padding: [7, 4]
           background: alpha(surface, 0.95)
           border: 1
-          borderColor: alpha(border, 0.9)
+          borderColor: alpha(blue, 0.7)
           radius: 0
           onTap: { tab = "layerfs"; screen() }
-          Text { text: "FS (${lfs.project_count ?? 0})"; font: pixelBold; fontSize: 8; color: bright_blue; align: center; maxLines: 1 }
+          Text { text: "TREE (${len(graphLanes)})"; font: pixelBold; fontSize: 8; color: bright_blue; align: center; maxLines: 1 }
         }
       }
     }
@@ -606,7 +611,7 @@ widget "orca hub" {
             borderColor: tab == "layerfs" ? bright_foreground : border
             radius: 0
             onTap: tab = "layerfs"
-            Text { text: "FS"; font: pixelBold; fontSize: 8; color: tab == "layerfs" ? background : bright_blue; align: center; maxLines: 1 }
+            Text { text: "TREE (${len(graphLanes)})"; font: pixelBold; fontSize: 8; color: tab == "layerfs" ? background : bright_blue; align: center; maxLines: 1 }
           }
         }
 
@@ -905,7 +910,7 @@ widget "orca hub" {
                     align: center
                     AgentMascot { agentKey: a.key; status: isSel ? "working" : "idle"; boxSize: 40; phase: hash(a.key) * 6 }
                     Text { text: upper(a.label); font: pixelBold; fontSize: 8; color: isSel ? foreground : muted; align: center; maxLines: 1 }
-                    Text { text: isSel ? "[ ON ]" : (a.active > 0 ? "${a.active} RUN" : "READY"); font: pixel; fontSize: 7; color: isSel ? green : muted; align: center }
+                    Text { text: isSel ? "[ ON ]" : (a.auth == true ? (a.active > 0 ? "${a.active} RUN" : "READY") : "NO AUTH"); font: pixel; fontSize: 7; color: isSel ? green : (a.auth == true ? bright_blue : muted); align: center }
                   }
                 }
               }
@@ -1193,18 +1198,293 @@ widget "orca hub" {
             }
           }
 
-          // ==================== TAB 3: LAYERFS-ARROW ====================
+          // ==================== TAB 4: LIVE WORKTREE TRAJECTORY GRAPH & LAYERFS ====================
           else {
+            // 1. Real-Time Pixel Worktree Trajectory Canvas
+            Box {
+              fill: width
+              padding: 10
+              background: alpha(surface, 0.96)
+              border: 2
+              borderColor: alpha(accent, 0.75)
+              radius: 0
+              Column {
+                gap: 8
+                Row {
+                  align: center
+                  Text { text: "WORKTREE TRAJECTORY // ${upper(graph.project ?? "NONE")}"; font: pixelBold; fontSize: 10; color: accent; weight: 1; maxLines: 1 }
+                  Text { text: "${len(graphLanes)} LANES"; font: pixel; fontSize: 8; color: bright_blue }
+                }
+
+                if len(graphLanes) == 0 {
+                  Text { text: "IMPORT A PROJECT BELOW TO RENDER LIVE WORKTREE GRAPH"; font: pixel; fontSize: 8; color: muted; align: center }
+                } else {
+                  Canvas {
+                    fill: width
+                    height: max(124, len(graphLanes) * 34 + 22)
+
+                    let rowH = 34
+                    let baseY = 18
+                    let leftX = 18
+                    let forkX = 48
+                    let maxX = width - 16
+                    let trackW = max(maxX - forkX, 80)
+
+                    // Subtle pixel grid
+                    for gx in range(0, width, 18) {
+                      line(gx, 0, gx, height, stroke: alpha(blue, 0.06), width: 1)
+                    }
+
+                    // Main trunk spine
+                    line(leftX, baseY, maxX, baseY, stroke: alpha(accent, 0.75), width: 3)
+                    rect(leftX - 4, baseY - 4, 8, 8, fill: accent)
+
+                    for ln in graphLanes {
+                      let ly = baseY + ln.idx * rowH
+                      let isLive = ln.state == "working" || ln.state == "needs_you" || ln.state == "idle"
+                      let isSel = activeLane != null && activeLane.branch == ln.branch
+                      let col = ln.branch == "main" ? accent
+                        : ln.agent == "claude" ? #d97757
+                        : ln.agent == "codex" ? #10a37f
+                        : ln.agent == "kimi" ? #38bdf8
+                        : ln.agent == "agy" ? #8b5cf6
+                        : ln.agent == "opencode" ? #4ade80
+                        : ln.agent == "cursor-agent" ? #60a5fa
+                        : ln.agent == "pi" ? #f59e0b
+                        : ln.agent == "mcode" ? #f472b6
+                        : ln.agent == "grok" ? #facc15
+                        : bright_blue
+
+                      // Highlight selected lane band
+                      if isSel {
+                        rect(2, ly - 13, width - 4, 28, fill: alpha(col, 0.14))
+                        rect(2, ly - 13, 3, 28, fill: col)
+                      }
+
+                      // Fork elbow from main rail to agent worktree rail
+                      let startX = ln.idx == 0 ? leftX : forkX + min(ln.idx * 10, 40)
+                      if ln.idx > 0 {
+                        line(startX - 14, baseY, startX - 14, ly, stroke: alpha(col, 0.6), width: 2)
+                        line(startX - 14, ly, startX, ly, stroke: alpha(col, 0.75), width: 2)
+                        rect(startX - 17, baseY - 3, 6, 6, fill: col)
+                      }
+
+                      // Commit trajectory nodes along rail
+                      let cs = ln.commits ?? []
+                      let n = max(len(cs), 1)
+                      let step = min(46, floor((maxX - startX - 36) / max(n, 1)))
+                      let endX = startX + n * step
+
+                      line(startX, ly, endX, ly, stroke: alpha(col, isLive ? 0.95 : 0.55), width: isLive ? 3 : 2)
+
+                      // Traveling live pulse pixel on active working worktrees
+                      if ln.state == "working" {
+                        let px = startX + ((time * 55 + ln.idx * 23) % max(endX - startX, 12))
+                        rect(px - 3, ly - 3, 6, 6, fill: bright_green)
+                      }
+
+                      // Draw each real commit node
+                      for ci in range(len(cs)) {
+                        let cx = startX + (ci + 1) * step
+                        let isHead = ci == len(cs) - 1
+                        rect(cx - 4, ly - 4, 8, 8, fill: isHead ? col : alpha(col, 0.85))
+                        if isHead && isLive {
+                          let pulse = floor(time * 4) % 2
+                          rect(cx - 6 - pulse, ly - 6 - pulse, 12 + pulse * 2, 12 + pulse * 2, stroke: ln.state == "needs_you" ? yellow : green, width: 1.5)
+                        }
+                      }
+
+                      // Branch + commit short label
+                      let tag = "${ln.branch} @${take(ln.head ?? "", 6)}" + (ln.state == "working" ? " [RUN]" : ln.state == "needs_you" ? " [ASK!]" : "")
+                      text(tag, startX + 2, ly - 10, size: 8, color: isSel ? foreground : muted)
+                    }
+                  }
+
+                  // 1-Tap Worktree Lane Switcher Grid
+                  Text { text: "TAP WORKTREE TO SWITCH / APPEND / REVERT:"; font: pixelBold; fontSize: 8; color: muted }
+                  Grid {
+                    columns: 2
+                    gap: 6
+                    for ln in graphLanes key ln.branch {
+                      let isSel = activeLane != null && activeLane.branch == ln.branch
+                      Box {
+                        padding: [6, 6]
+                        background: isSel ? alpha(accent, 0.22) : alpha(background, 0.72)
+                        border: isSel ? 2 : 1
+                        borderColor: isSel ? accent : (ln.state == "working" ? alpha(green, 0.6) : border)
+                        radius: 0
+                        onTap: selBranch = ln.branch
+                        Row {
+                          gap: 6
+                          align: center
+                          AgentMascot { agentKey: ln.agent; status: ln.state == "stopped" || ln.state == "main" ? "idle" : ln.state; boxSize: 24; phase: hash(ln.branch) * 6 }
+                          Column {
+                            weight: 1
+                            gap: 1
+                            Text { text: ln.branch; font: pixelBold; fontSize: 8; color: isSel ? foreground : bright_blue; maxLines: 1 }
+                            Text { text: "@${take(ln.head ?? "", 7)} · ${upper(ln.state)}"; font: pixel; fontSize: 7; color: ln.state == "working" ? green : ln.state == "needs_you" ? yellow : muted; maxLines: 1 }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            // 2. Selected Worktree Action Dock (Switch / Append Prompt / Commit Timeline & Revert)
+            if activeLane != null {
+              Box {
+                fill: width
+                padding: 12
+                background: alpha(surface, 0.95)
+                border: 1
+                borderColor: accent
+                radius: 0
+                Column {
+                  gap: 10
+                  Row {
+                    gap: 8
+                    align: center
+                    AgentMascot { agentKey: activeLane.agent; status: activeLane.state == "stopped" || activeLane.state == "main" ? "idle" : activeLane.state; boxSize: 38; phase: hash(activeLane.branch) * 6 }
+                    Column {
+                      weight: 1
+                      gap: 2
+                      Text { text: "${upper(activeLane.label ?? activeLane.agent)} // ${activeLane.branch}"; font: pixelBold; fontSize: 11; color: foreground; maxLines: 1 }
+                      Text { text: "HEAD @${take(activeLane.head ?? "", 10)} · ${activeLane.commit_count ?? 0} commits · ${upper(activeLane.state)}"; font: mono; fontSize: 9; color: accent; maxLines: 1 }
+                    }
+                  }
+
+                  // Switch / Save / Revert / Publish Row
+                  Row {
+                    gap: 5
+                    Box {
+                      weight: 1; padding: [8, 3]; background: accent; radius: 0
+                      onTap: {
+                        if activeLane.session_id != null && activeLane.session_id != "" {
+                          terminal("tmux attach -t ${sh(activeLane.session_id)}")
+                        } else {
+                          run("orca-hub resume ${sh(activeLane.project)} ${sh(activeLane.branch)} --agent ${sh(activeLane.agent)}")
+                          lastNotice = "Resumed ${activeLane.agent} on ${activeLane.branch}"
+                          refresh()
+                        }
+                      }
+                      Text { text: activeLane.session_id != null && activeLane.session_id != "" ? "SWITCH" : "RESUME"; font: pixelBold; fontSize: 8; color: background; align: center }
+                    }
+                    if activeLane.branch != "main" {
+                      Box {
+                        weight: 1; padding: [8, 3]; background: alpha(blue, 0.18); border: 1; borderColor: alpha(blue, 0.55); radius: 0
+                        onTap: { run("orca-hub checkpoint ${sh(activeLane.project)} ${sh(activeLane.branch)}"); lastNotice = "Saved Arrow checkpoint on ${activeLane.branch}"; refresh() }
+                        Text { text: "SAVE"; font: pixelBold; fontSize: 8; color: bright_blue; align: center }
+                      }
+                      Box {
+                        weight: 1; padding: [8, 3]; background: alpha(yellow, 0.18); border: 1; borderColor: alpha(yellow, 0.65); radius: 0
+                        onTap: { run("orca-hub revert ${sh(activeLane.project)} ${sh(activeLane.branch)}"); lastNotice = "Reverted 1 step on ${activeLane.branch}"; refresh() }
+                        Text { text: "REVERT"; font: pixelBold; fontSize: 8; color: yellow; align: center }
+                      }
+                      Box {
+                        weight: 1; padding: [8, 3]; background: alpha(green, 0.18); border: 1; borderColor: alpha(green, 0.55); radius: 0
+                        onTap: { run("orca-hub publish ${sh(activeLane.project)} ${sh(activeLane.branch)}"); lastNotice = "Published ${activeLane.branch} -> main"; refresh() }
+                        Text { text: "PUB"; font: pixelBold; fontSize: 8; color: green; align: center }
+                      }
+                    }
+                  }
+
+                  // Inline Append Follow-Up Prompt (works even if agent stopped: auto-resumes worktree!)
+                  Column {
+                    gap: 4
+                    Text { text: "APPEND FOLLOW-UP PROMPT TO ${upper(activeLane.branch)}:"; font: pixelBold; fontSize: 8; color: bright_magenta }
+                    Row {
+                      gap: 6
+                      align: center
+                      Input {
+                        text: appendDraft
+                        placeholder: "追加提示词 (send to live or auto-resume)..."
+                        onChange: appendDraft = value
+                        onSubmit: {
+                          if trim(value) != "" {
+                            run("orca-hub append ${sh(activeLane.project)} ${sh(activeLane.branch)} ${sh(trim(value))} --agent ${sh(activeLane.agent)}")
+                            lastNotice = "Appended prompt to ${activeLane.branch}"
+                            appendDraft = ""
+                            refresh()
+                          }
+                        }
+                        weight: 1
+                      }
+                      Button {
+                        text: "send"
+                        color: accent
+                        onTap: {
+                          if trim(appendDraft) != "" {
+                            run("orca-hub append ${sh(activeLane.project)} ${sh(activeLane.branch)} ${sh(trim(appendDraft))} --agent ${sh(activeLane.agent)}")
+                            lastNotice = "Appended prompt to ${activeLane.branch}"
+                            appendDraft = ""
+                            refresh()
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  // Real Arrow Commit Timeline with per-commit REVERT
+                  Column {
+                    gap: 5
+                    Text { text: "COMMIT TIMELINE (TAP REVERT TO ROLL BACK):"; font: pixelBold; fontSize: 8; color: muted }
+                    for cm in reverse(activeLane.commits ?? []) key cm.id {
+                      Row {
+                        gap: 6
+                        align: center
+                        Box {
+                          width: 52
+                          padding: [3, 3]
+                          background: alpha(cm.id == activeLane.head ? green : blue, 0.18)
+                          radius: 0
+                          Text { text: take(cm.id, 7); font: pixelBold; fontSize: 7; color: cm.id == activeLane.head ? green : bright_blue; align: center }
+                        }
+                        Column {
+                          weight: 1
+                          gap: 1
+                          Text { text: cm.msg ?? "checkpoint"; font: mono; fontSize: 9; color: foreground; maxLines: 1 }
+                          Text { text: "${cm.time ?? ""}  +${cm.added ?? 0} ~${cm.modified ?? 0} -${cm.deleted ?? 0}"; font: pixel; fontSize: 7; color: muted; maxLines: 1 }
+                        }
+                        if cm.id != activeLane.head {
+                          Box {
+                            width: 54
+                            padding: [4, 3]
+                            background: alpha(yellow, 0.2)
+                            border: 1
+                            borderColor: alpha(yellow, 0.6)
+                            radius: 0
+                            onTap: { run("orca-hub revert ${sh(activeLane.project)} ${sh(activeLane.branch)} ${sh(cm.id)}"); lastNotice = "Reverted ${activeLane.branch} -> @${take(cm.id, 7)}"; refresh() }
+                            Text { text: "REVERT"; font: pixelBold; fontSize: 7; color: yellow; align: center }
+                          }
+                        } else {
+                          Box {
+                            width: 44
+                            padding: [3, 3]
+                            background: alpha(green, 0.16)
+                            radius: 0
+                            Text { text: "HEAD"; font: pixelBold; fontSize: 7; color: green; align: center }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            // 3. Apache Arrow Store Stats & Project Import
             Box {
               fill: width
               padding: 12
               background: alpha(surface, 0.94)
-              border: 2
-              borderColor: alpha(accent, 0.7)
+              border: 1
+              borderColor: border
               radius: 0
               Column {
                 gap: 8
-                Text { text: "APACHE ARROW + PARQUET + ZSTD STORE"; font: pixelBold; fontSize: 10; color: accent }
+                Text { text: "APACHE ARROW + PARQUET + ZSTD STORE"; font: pixelBold; fontSize: 9; color: accent }
                 Row {
                   gap: 8
                   Box {
@@ -1250,48 +1530,6 @@ widget "orca hub" {
                       lastNotice = "Imported project ${trim(newProjName)}"
                       newProjName = ""
                       refresh()
-                    }
-                  }
-                }
-              }
-            }
-
-            for pr in projects key pr.name {
-              Box {
-                fill: width
-                padding: 12
-                background: alpha(surface, 0.94)
-                border: 1
-                borderColor: border
-                radius: 0
-                Column {
-                  gap: 8
-                  Row {
-                    align: center
-                    Text { text: upper(pr.name); font: pixelBold; fontSize: 12; color: bright_blue; weight: 1 }
-                    Text { text: "${pr.branch_count} BRANCHES"; font: pixel; fontSize: 8; color: accent }
-                  }
-                  Text { text: pr.source_dir; font: mono; fontSize: 9; color: muted; maxLines: 1 }
-                  for br in pr.branches key br.name {
-                    Row {
-                      gap: 6
-                      align: center
-                      Text { text: br.name; font: mono; fontSize: 10; color: br.name == "main" ? green : foreground; weight: 1; maxLines: 1 }
-                      Text { text: take(br.head, 7); font: pixel; fontSize: 8; color: muted }
-                      if br.name != "main" {
-                        Box {
-                          width: 48
-                          padding: [4, 4]; background: alpha(blue, 0.18); border: 1; borderColor: alpha(blue, 0.5); radius: 0
-                          onTap: { run("orca-hub checkpoint ${sh(pr.name)} ${sh(br.name)}"); lastNotice = "Checkpointed ${pr.name}/${br.name}"; refresh() }
-                          Text { text: "SAVE"; font: pixel; fontSize: 8; color: bright_blue; align: center }
-                        }
-                        Box {
-                          width: 44
-                          padding: [4, 4]; background: alpha(green, 0.18); border: 1; borderColor: alpha(green, 0.5); radius: 0
-                          onTap: { run("orca-hub publish ${sh(pr.name)} ${sh(br.name)}"); lastNotice = "Published ${pr.name}/${br.name} -> main"; refresh() }
-                          Text { text: "PUB"; font: pixel; fontSize: 8; color: green; align: center }
-                        }
-                      }
                     }
                   }
                 }

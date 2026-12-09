@@ -270,6 +270,31 @@ class TestArrowLayerFS(unittest.TestCase):
         self.assertTrue(cr["checks"][0]["ok"])
         self.assertFalse(cr["checks"][1]["ok"])
 
+    def test_smart_revert_dirty_and_parent_step_back(self) -> None:
+        self.fs.init_project("demo", self.src_dir)
+        fk = self.fs.fork_branch("demo", "kimi-work")
+        ws = Path(fk["workspace"])
+        c0 = fk["head"]
+
+        # Commit v2
+        (ws / "src" / "app.py").write_text("print('v2')\n", encoding="utf-8")
+        cp2 = self.fs.checkpoint("demo", "kimi-work", message="v2", author="kimi")
+        c2 = cp2["commit"]
+
+        # Make uncommitted dirty edit -> smart revert discards dirty back to c2
+        (ws / "src" / "app.py").write_text("print('dirty')\n", encoding="utf-8")
+        r1 = self.fs.revert("demo", "kimi-work")
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["action"], "discard_dirty")
+        self.assertEqual((ws / "src" / "app.py").read_text(encoding="utf-8"), "print('v2')\n")
+
+        # Clean workspace -> smart revert steps back 1 parent commit to c0
+        r2 = self.fs.revert("demo", "kimi-work")
+        self.assertTrue(r2["ok"])
+        self.assertEqual(r2["action"], "step_back_parent")
+        self.assertEqual(r2["commit"], c0)
+        self.assertEqual((ws / "src" / "app.py").read_text(encoding="utf-8"), "print('v1')\n")
+
 
 if __name__ == "__main__":
     unittest.main()

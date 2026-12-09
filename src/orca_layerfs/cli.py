@@ -178,6 +178,25 @@ def main(argv: list[str] | None = None) -> int:
     p_rew.add_argument("branch")
     p_rew.add_argument("commit")
 
+    p_rev = sub.add_parser("revert", help="Smart revert: rewind to commit, discard dirty edits, or step back 1 commit")
+    p_rev.add_argument("project")
+    p_rev.add_argument("branch")
+    p_rev.add_argument("commit", nargs="?", default="")
+
+    p_app = sub.add_parser("append", help="Append follow-up prompt to a worktree branch (wakes/resumes if stopped)")
+    p_app.add_argument("project")
+    p_app.add_argument("branch")
+    p_app.add_argument("prompt")
+    p_app.add_argument("--agent", default="")
+
+    p_res = sub.add_parser("resume", help="Ensure a live agent session is running on an existing worktree branch")
+    p_res.add_argument("project")
+    p_res.add_argument("branch")
+    p_res.add_argument("--agent", default="")
+
+    p_gr = sub.add_parser("graph", help="Output live Worktree Trajectory Graph JSON")
+    p_gr.add_argument("--project", default="")
+
     p_hist = sub.add_parser("history", help="Show commit history from Apache Parquet ledger")
     p_hist.add_argument("--project", default=None)
     p_hist.add_argument("--branch", default=None)
@@ -280,6 +299,14 @@ def main(argv: list[str] | None = None) -> int:
             _out(orca.store.publish(args.project, args.branch, force=args.force, sync_source=not args.no_sync))
         elif args.cmd == "rewind":
             _out(orca.store.rewind(args.project, args.branch, args.commit))
+        elif args.cmd == "revert":
+            _out(orca.store.revert(args.project, args.branch, commit_id=args.commit))
+        elif args.cmd == "append":
+            _out(orca.append_prompt_to_branch(args.project, args.branch, args.prompt, agent=args.agent))
+        elif args.cmd == "resume":
+            _out(orca.resume_branch(args.project, args.branch, agent=args.agent))
+        elif args.cmd == "graph":
+            _out(orca.build_worktree_graph(orca.list_sessions(include_dirty=False), project=args.project))
         elif args.cmd == "history":
             _out(orca.store.history(project=args.project, branch=args.branch, limit=args.limit))
         elif args.cmd == "status":

@@ -235,6 +235,8 @@ class OrcaOrchestrator:
         _atomic_write_bytes(self.sessions_meta_path, json.dumps(meta, indent=2).encode("utf-8"))
 
     def installed_agents(self) -> list[dict[str, Any]]:
+        from .agentenv import has_agent_auth
+
         out = []
         for spec in AGENT_SPECS:
             path = shutil.which(spec["bin"])
@@ -244,6 +246,7 @@ class OrcaOrchestrator:
                 "bin": spec["bin"],
                 "color": spec["color"],
                 "installed": path is not None,
+                "auth": has_agent_auth(spec["key"]) if path is not None else False,
                 "path": path or "",
             })
         return out
@@ -986,14 +989,160 @@ class OrcaOrchestrator:
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
+    def _infer_agent_from_branch(self, branch: str) -> str:
+        low = branch.lower()
+        if low == "main":
+            return "orca"
+        for spec in AGENT_SPECS:
+            k = spec["key"]
+            if k in low:
+                return k
+        return "shell"
+
+    def build_worktree_graph(self, sessions: list[dict[str, Any]], project: str = "") -> dict[str, Any]:
+        """Build real-time worktree trajectory DAG JSON (sub-ms, zero pyarrow import) for Canvas visualization."""
+        lfs = self._fast_layerfs_summary()
+        projects = lfs.get("projects") or []
+        if not projects:
+            return {"project": "", "main_head": "", "lanes": [], "max_nodes": 1}
+
+        target_proj = next((p for p in projects if p["name"] == project), None) if project else projects[0]
+        if not target_proj:
+            target_proj = projects[0]
+        pname = target_proj["name"]
+
+        # Load cached commits list (zero pyarrow)
+        commits_cache_path = self.home / "commits_cache.json"
+        all_commits: list[dict[str, Any]] = []
+        if commits_cache_path.exists():
+            try:
+                all_commits = [c for c in json.loads(commits_cache_path.read_text(encoding="utf-8")) if c.get("project") == pname]
+            except Exception:
+                all_commits = []
+
+        commits_by_branch: dict[str, list[dict[str, Any]]] = {}
+        commits_by_id: dict[str, dict[str, Any]] = {}
+        for c in all_commits:
+            commits_by_id[c["id"]] = c
+            commits_by_branch.setdefault(c["branch"], []).append(c)
+
+        # Index live sessions by (project, branch)
+        live_by_branch: dict[str, dict[str, Any]] = {}
+        for s in sessions:
+            if s.get("project") == pname and s.get("branch"):
+                live_by_branch[s["branch"]] = s
+
+        # Also index historical session metadata (for role/agent info even after tmux stops)
+        meta = self._read_meta()
+        meta_by_branch: dict[str, dict[str, Any]] = {}
+        for sid, m in meta.items():
+            if m.get("project") == pname and m.get("branch"):
+                meta_by_branch[m["branch"]] = dict(m, session_id=sid)
+
+        raw_branches = target_proj.get("branches") or []
+        main_b = next((b for b in raw_branches if b["name"] == "main"), None)
+        others = [b for b in raw_branches if b["name"] != "main"]
+        # Active live branches first, then newest created_at_ms
+        others.sort(key=lambda b: (b["name"] not in live_by_branch, -(b.get("created_at_ms") or 0)))
+
+        ordered = ([main_b] if main_b else []) + others[:7]
+        lanes: list[dict[str, Any]] = []
+        max_nodes = 1
+
+        for idx, b in enumerate(ordered):
+            bname = b["name"]
+            live = live_by_branch.get(bname)
+            mrec = meta_by_branch.get(bname, {})
+            ag = (live["agent"] if live else mrec.get("agent")) or self._infer_agent_from_branch(bname)
+            b_commits = commits_by_branch.get(bname, [])[-5:]
+            # Ensure base/head anchor appears even right after O(1) fork (before first commit on branch)
+            if not b_commits and b.get("head"):
+                anchor = commits_by_id.get(b["head"])
+                b_commits = [{
+                    "id": b["head"],
+                    "parent": anchor["parent"] if anchor else "",
+                    "msg": anchor["msg"] if anchor else f"forked from {b.get('base', '')[:7]}",
+                    "time": anchor["time"] if anchor else "",
+                    "added": 0,
+                    "modified": 0,
+                    "deleted": 0,
+                }]
+
+            node_count = len(b_commits) + (1 if live else 0)
+            if node_count > max_nodes:
+                max_nodes = node_count
+
+            lanes.append({
+                "idx": idx,
+                "branch": bname,
+                "project": pname,
+                "agent": ag,
+                "label": AGENT_BY_KEY.get(ag, {}).get("label", "MAIN" if bname == "main" else ag.upper()),
+                "color": AGENT_BY_KEY.get(ag, {}).get("color", "#7aa2f7"),
+                "role": (live.get("role") if live else mrec.get("role", "")) or ("MAIN" if bname == "main" else ""),
+                "session_id": live["id"] if live else "",
+                "state": live["state"] if live else ("main" if bname == "main" else "stopped"),
+                "head": b.get("head", ""),
+                "base": b.get("base", ""),
+                "workspace": b.get("workspace", ""),
+                "last_line": live.get("last_line", "") if live else (b_commits[-1]["msg"] if b_commits else "idle worktree"),
+                "uptime": live.get("uptime", "") if live else "",
+                "commits": b_commits,
+                "commit_count": len(b_commits),
+            })
+
+        return {
+            "project": pname,
+            "main_head": main_b["head"] if main_b else "",
+            "lane_count": len(lanes),
+            "lanes": lanes,
+            "max_nodes": max_nodes,
+        }
+
+    def append_prompt_to_branch(self, project: str, branch: str, prompt: str, agent: str = "") -> dict[str, Any]:
+        """Append a follow-up prompt to a branch's live agent session (or resume one on that exact worktree)."""
+        from .tuidrive import send_bracketed_paste
+
+        sessions = self.list_sessions(include_dirty=False)
+        live = next((s for s in sessions if s.get("project") == project and s.get("branch") == branch), None)
+        if live:
+            res = send_bracketed_paste(live["id"], prompt, submit=True)
+            self.bus.post(
+                sender="user",
+                sender_agent="orca",
+                recipient=live["agent"],
+                kind="dm",
+                body=f"[append -> {branch}] {prompt}",
+                project=project,
+                branch=branch,
+            )
+            return {"ok": True, "mode": "sent_to_live", "session": live["id"], "agent": live["agent"], "paste": res}
+
+        # No live session on this worktree -> resume/spawn agent directly on the existing branch!
+        ag = agent or self._infer_agent_from_branch(branch)
+        if ag in ("orca", "shell"):
+            ag = "agy"
+        sp = self.spawn(agent=ag, project=project, branch=branch, task=prompt, auto_fork=False)
+        return {"ok": True, "mode": "resumed_worktree", "session": sp["session"], "agent": ag, "spawn": sp}
+
+    def resume_branch(self, project: str, branch: str, agent: str = "") -> dict[str, Any]:
+        """Ensure an interactive agent tmux session is alive on an existing LayerFS worktree branch."""
+        sessions = self.list_sessions(include_dirty=False)
+        live = next((s for s in sessions if s.get("project") == project and s.get("branch") == branch), None)
+        if live:
+            return {"ok": True, "mode": "already_running", "session": live["id"], "agent": live["agent"]}
+        ag = agent or self._infer_agent_from_branch(branch)
+        if ag in ("orca", "shell"):
+            ag = "agy"
+        sp = self.spawn(agent=ag, project=project, branch=branch, task="", auto_fork=False)
+        return {"ok": True, "mode": "resumed", "session": sp["session"], "agent": ag, "spawn": sp}
     def send_input(self, session: str, text: str, enter: bool = True) -> dict[str, Any]:
+        from .tuidrive import send_bracketed_paste
+
         if text == "^C":
             subprocess.run(["tmux", "send-keys", "-t", session, "C-c"], check=True)
             return {"ok": True, "session": session, "sent": "C-c"}
-        subprocess.run(["tmux", "send-keys", "-t", session, "-l", text], check=True)
-        if enter:
-            subprocess.run(["tmux", "send-keys", "-t", session, "Enter"], check=True)
-        return {"ok": True, "session": session, "sent": text}
+        return send_bracketed_paste(session, text, submit=enter)
 
     def stop_session(self, session: str, checkpoint_first: bool = True) -> dict[str, Any]:
         meta = self._read_meta()
@@ -1083,6 +1232,7 @@ class OrcaOrchestrator:
                 }
             except Exception:
                 pass
+        graph = self.build_worktree_graph(sessions)
         payload = {
             "ts_ms": _now_ms(),
             "counts": counts,
@@ -1091,6 +1241,7 @@ class OrcaOrchestrator:
             "layerfs": lfs,
             "bus": {"count": len(bus_recent), "recent": bus_recent},
             "board": board_snap,
+            "graph": graph,
             "telemetry": {"hot_ipc_bytes": tele_hot, "parquet_bytes": tele_pq},
             "hud_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
