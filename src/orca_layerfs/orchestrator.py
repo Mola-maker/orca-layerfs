@@ -48,7 +48,7 @@ AGENT_SPECS: list[dict[str, Any]] = [
     {"key": "claude", "bin": "claude", "label": "Claude", "color": "#D97757", "prompt_mode": "arg"},
     {"key": "codex", "bin": "codex", "label": "Codex", "color": "#10A37F", "prompt_mode": "arg"},
     {"key": "kimi", "bin": "kimi", "label": "Kimi", "color": "#38BDF8", "prompt_mode": "send"},
-    {"key": "agy", "bin": "agy", "label": "Antigravity", "color": "#8B5CF6", "prompt_mode": "send"},
+    {"key": "agy", "bin": "agy", "label": "Antigravity", "color": "#8B5CF6", "prompt_mode": "flag_i"},
     {"key": "opencode", "bin": "opencode", "label": "OpenCode", "color": "#4ADE80", "prompt_mode": "send"},
     {"key": "cursor-agent", "bin": "cursor-agent", "label": "Cursor", "color": "#60A5FA", "prompt_mode": "arg"},
     {"key": "pi", "bin": "pi", "label": "Pi", "color": "#F59E0B", "prompt_mode": "arg"},
@@ -430,8 +430,13 @@ class OrcaOrchestrator:
         if agent_key == "pi":
             # --no-mcp in lean swarm mode saves 2 OS processes per agent (Android 15 phantom process limit = 32)
             extra_flags = " --approve --no-mcp" if lean else " --approve"
+        elif agent_key == "kimi":
+            extra_flags = " --yolo"
         if task and spec["prompt_mode"] == "arg":
             cmd = f"{shlex.quote(binary)}{extra_flags} {shlex.quote(task)}"
+        elif task and spec["prompt_mode"] == "flag_i":
+            # agy -i "<prompt>" ALWAYS starts a fresh interactive conversation (never hijacks an existing chat!)
+            cmd = f"{shlex.quote(binary)}{extra_flags} -i {shlex.quote(task)}"
         else:
             cmd = f"{shlex.quote(binary)}{extra_flags}"
         # Use `exec` in lean swarm mode so bash isn't kept alive as a parent process
@@ -516,16 +521,16 @@ class OrcaOrchestrator:
 
         subprocess.run(["tmux", "set-option", "-t", session_name, "remain-on-exit", "on"], capture_output=True)
 
-        # For TUI agents that don't take a positional prompt, deliver via bracketed paste after settle
+        # For TUI agents that don't take a positional prompt (kimi, opencode), poll until TUI is ready then paste
         spec = AGENT_BY_KEY.get(agent)
         if task and not resume_cmd and spec and spec["prompt_mode"] == "send":
             paste_py = (
-                "import sys, time; sys.path.insert(0, '/root/orca-layerfs/src'); "
-                "from orca_layerfs.tuidrive import send_bracketed_paste; "
-                "time.sleep(2.4); send_bracketed_paste(sys.argv[1], sys.argv[2], submit=True)"
+                "import sys; sys.path.insert(0, '/root/orca-layerfs/src'); "
+                "from orca_layerfs.tuidrive import wait_and_deliver_prompt; "
+                "wait_and_deliver_prompt(sys.argv[1], sys.argv[2], agent=sys.argv[3], timeout_s=22.0)"
             )
             subprocess.Popen(
-                ["python3", "-c", paste_py, session_name, task],
+                ["python3", "-c", paste_py, session_name, task, agent],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -581,16 +586,12 @@ class OrcaOrchestrator:
         if not ready:
             return [], []
 
-        # Dynamic Android 15 /proc phantom-process safeguard (StepFun-5 R2)
+        # Wave concurrency cap (default 5 simultaneous agents per team to stay mobile-safe)
         from .reaper import compute_phantom_budget
         budget = compute_phantom_budget(self.list_sessions(include_dirty=False))
         max_conc = int(os.environ.get("ORCA_MAX_CONCURRENT", "5"))
         active_now = sum(1 for t in roster if t.get("status") == "running")
-        slots = max(0, max_conc - active_now)
-        if budget["safe_new_slots"] > 0:
-            slots = min(slots, budget["safe_new_slots"])
-        elif active_now == 0:
-            slots = min(slots, 2)  # Always allow at least 2 lean workers when idle
+        slots = max(0, max_conc - active_now) if max_conc > 0 else len(ready)
         ready = ready[:slots]
         if not ready:
             return [], []

@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -140,8 +141,60 @@ def send_bracketed_paste(session: str, text: str, submit: bool = True) -> dict[s
         else:
             subprocess.run(["tmux", "paste-buffer", "-p", "-d", "-b", buf_name, "-t", session], check=True, timeout=2.0)
     if submit:
+        time.sleep(0.15)
         subprocess.run(["tmux", "send-keys", "-t", session, "Enter"], check=True, timeout=1.5)
     return {"ok": True, "session": session, "mode": "bracketed-paste", "chars": len(text)}
+
+
+TUI_READY_RE = re.compile(
+    r"(│\s*>|^\s*[>❯›]\s*$|context:\s*0%|ask\s+anything|type\s+a\s+message|for\s+shortcuts|ctrl\+|tab\s+switch)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def wait_and_deliver_prompt(session: str, text: str, agent: str = "", timeout_s: float = 20.0) -> dict[str, Any]:
+    """Poll tmux pane until the TUI input box actually boots, then paste + submit reliably."""
+    deadline = time.monotonic() + timeout_s
+    ready = False
+    while time.monotonic() < deadline:
+        try:
+            r = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", session, "-S", "-20"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if r.returncode != 0:
+                return {"ok": False, "error": "session vanished before TUI ready"}
+            screen = r.stdout
+            if SAFE_TRUST_RE.search(screen):
+                auto_answer_safe_trust(session)
+                time.sleep(0.8)
+                continue
+            if TUI_READY_RE.search(screen):
+                ready = True
+                break
+        except Exception:
+            pass
+        time.sleep(0.45)
+
+    time.sleep(0.35 if ready else 0.1)
+    res = send_bracketed_paste(session, text, submit=True)
+    # Verify submission: some TUIs (like Kimi/OpenCode) need a brief settle before Enter submits a multi-line paste
+    time.sleep(0.55)
+    try:
+        r2 = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-t", session, "-S", "-12"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        if r2.returncode == 0 and text[:24] in r2.stdout and not WORKING_RE.search(r2.stdout):
+            subprocess.run(["tmux", "send-keys", "-t", session, "Enter"], capture_output=True, timeout=1.5)
+    except Exception:
+        pass
+    res["tui_ready_detected"] = ready
+    return res
 
 
 def respond_permission(session: str, allow: bool = True) -> dict[str, Any]:
