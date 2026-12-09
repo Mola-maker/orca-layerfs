@@ -45,14 +45,59 @@ def main(argv: list[str] | None = None) -> int:
     p_fan.add_argument("--task", default="", help="Shared task / prompt for all launched agents")
     p_fan.add_argument("--cwd", default="", help="Working directory when not using a LayerFS project")
 
-    # Auto-decomposing squad dispatch
-    p_disp = sub.add_parser("dispatch", help="Auto-split a goal into specialized per-agent subtasks and launch squad")
+    # Auto-decomposing DAG squad dispatch
+    p_disp = sub.add_parser("dispatch", help="Auto-split a goal into a DAG Task Board and launch Wave 1 (or --plan-only)")
     p_disp.add_argument("--goal", required=True, help="High-level goal to decompose across agents")
     p_disp.add_argument("--agents", required=True, help="Comma-separated agents, e.g. claude,codex,kimi")
     p_disp.add_argument("--project", default="", help="LayerFS project name")
     p_disp.add_argument("--from", dest="from_branch", default="main")
-    p_disp.add_argument("--planner", default="fast", help="fast (instant) | claude | codex | agy")
+    p_disp.add_argument("--planner", default="fast", help="fast (default <1ms) | agy | claude | codex")
+    p_disp.add_argument("--plan-only", action="store_true", help="Create DAG plan on board without launching yet")
     p_disp.add_argument("--cwd", default="")
+
+    # DAG Task Board controls
+    p_board = sub.add_parser("board", help="Show active DAG Task Board and seen_cursor")
+    p_board.add_argument("--team", default="")
+
+    p_start_team = sub.add_parser("start-team", help="Start ready wave tasks of a planned team")
+    p_start_team.add_argument("team_id")
+
+    p_comp = sub.add_parser("complete", help="Complete a DAG task, checkpoint LayerFS, and unlock downstream waves")
+    p_comp.add_argument("team_id")
+    p_comp.add_argument("task_id")
+    p_comp.add_argument("--summary", default="")
+    p_comp.add_argument("--failed", action="store_true")
+    p_comp.add_argument("--seen-cursor", type=int, default=None)
+
+    # Tiered permission approval & cross-agent session carry
+    p_allow = sub.add_parser("allow", help="Approve an ASK! permission dialog on a running session")
+    p_allow.add_argument("session")
+
+    p_deny = sub.add_parser("deny", help="Deny an ASK! permission dialog on a running session")
+    p_deny.add_argument("session")
+
+    p_carry = sub.add_parser("carry", help="Magpie-style cross-agent session conversion and resume")
+    p_carry.add_argument("session")
+    p_carry.add_argument("--to", dest="to_agent", required=True)
+    p_carry.add_argument("--no-launch", action="store_true")
+
+    # Shared cross-agent memory
+    p_msearch = sub.add_parser("memory-search", help="Search shared cross-agent memory")
+    p_msearch.add_argument("query", nargs="?", default="")
+    p_msearch.add_argument("--project", default="")
+
+    p_msave = sub.add_parser("memory-save", help="Save a shared cross-agent memory")
+    p_msave.add_argument("text")
+    p_msave.add_argument("--kind", default="fact")
+    p_msave.add_argument("--scope", default="")
+    p_msave.add_argument("--project", default="")
+    p_msave.add_argument("--pinned", action="store_true")
+
+    p_mforget = sub.add_parser("memory-forget", help="Archive a shared memory by id")
+    p_mforget.add_argument("mem_id")
+
+    # Unified stdio MCP server
+    sub.add_parser("mcp", help="Run unified Orca x LayerFS-Arrow stdio MCP server")
 
     # Apache Arrow Inter-Agent Message Bus
     p_say = sub.add_parser("say", help="Broadcast a message to all teammates on the Arrow bus")
@@ -166,6 +211,9 @@ def main(argv: list[str] | None = None) -> int:
                 task=args.task,
                 cwd=args.cwd,
             ))
+        elif args.cmd == "mcp":
+            from .mcp_server import serve_stdio
+            return serve_stdio()
         elif args.cmd == "dispatch":
             _out(orca.dispatch(
                 goal=args.goal,
@@ -174,7 +222,32 @@ def main(argv: list[str] | None = None) -> int:
                 from_branch=args.from_branch,
                 cwd=args.cwd,
                 planner=args.planner,
+                plan_only=args.plan_only,
             ))
+        elif args.cmd == "board":
+            _out(orca.board.get_team(args.team) if args.team else orca.board.fast_summary())
+        elif args.cmd == "start-team":
+            _out(orca.start_team(args.team_id))
+        elif args.cmd == "complete":
+            _out(orca.complete_task(
+                team_id=args.team_id,
+                task_id=args.task_id,
+                summary=args.summary,
+                failed=args.failed,
+                seen_cursor=args.seen_cursor,
+            ))
+        elif args.cmd == "allow":
+            _out(orca.allow_session(args.session))
+        elif args.cmd == "deny":
+            _out(orca.deny_session(args.session))
+        elif args.cmd == "carry":
+            _out(orca.carry_session(args.session, to_agent=args.to_agent, launch=not args.no_launch))
+        elif args.cmd == "memory-search":
+            _out(orca.memory.search(query=args.query, project=args.project))
+        elif args.cmd == "memory-save":
+            _out(orca.memory.save(text=args.text, kind=args.kind, scope=args.scope, project=args.project, pinned=args.pinned))
+        elif args.cmd == "memory-forget":
+            _out(orca.memory.forget(args.mem_id))
         elif args.cmd == "say":
             _out(orca.say(args.body, sender=args.sender, team_id=args.team, poke=args.poke))
         elif args.cmd == "dm":

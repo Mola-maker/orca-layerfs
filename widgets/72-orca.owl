@@ -22,6 +22,7 @@ widget "orca hub" {
 
   state tab = "sessions"
   state launchMode = "dispatch" persist
+  state runStyle = "auto" persist
   state picked = ["claude", "codex", "kimi"] persist
   state selProject = "" persist
   state taskDraft = ""
@@ -29,6 +30,7 @@ widget "orca hub" {
   state busDraft = ""
   state sendTarget = ""
   state sendDraft = ""
+  state carryTarget = ""
   state newProjName = ""
   state newProjDir = "/root"
   state lastNotice = ""
@@ -43,6 +45,9 @@ widget "orca hub" {
   let busMsgs = bus.recent ?? []
   let busCnt = bus.count ?? 0
   let latestMsg = first(busMsgs)
+  let board = h.board ?? {}
+  let activeTeam = board.active_team
+  let boardTasks = activeTeam != null ? (activeTeam.tasks ?? []) : []
   let workingCnt = counts.working ?? 0
   let askCnt = counts.needs_you ?? 0
   let idleCnt = counts.idle ?? 0
@@ -707,33 +712,102 @@ widget "orca hub" {
                       }
                     }
 
+                    // Tiered Permission Approval Bar when ASK! dialog detected
+                    if s.state == "needs_you" {
+                      Box {
+                        fill: width
+                        padding: 8
+                        background: alpha(yellow, 0.14)
+                        border: 1
+                        borderColor: yellow
+                        radius: 0
+                        Column {
+                          gap: 6
+                          Text { text: "APPROVAL REQUIRED: ${s.dialog_prompt ?? s.last_line}"; font: mono; fontSize: 9; color: yellow; maxLines: 2 }
+                          Row {
+                            gap: 6
+                            Box {
+                              weight: 1; padding: [7, 4]; background: green; radius: 0
+                              onTap: { run("orca-hub allow ${sh(s.id)}"); lastNotice = "Allowed ${s.agent} (${s.id})"; refresh() }
+                              Text { text: "[ ALLOW ]"; font: pixelBold; fontSize: 9; color: background; align: center }
+                            }
+                            Box {
+                              weight: 1; padding: [7, 4]; background: red; radius: 0
+                              onTap: { run("orca-hub deny ${sh(s.id)}"); lastNotice = "Denied ${s.agent} (${s.id})"; refresh() }
+                              Text { text: "[ DENY ]"; font: pixelBold; fontSize: 9; color: background; align: center }
+                            }
+                          }
+                        }
+                      }
+                    }
+
                     // Quick Action Row
                     Row {
-                      gap: 6
+                      gap: 5
                       Box {
-                        weight: 1; padding: [7, 4]; background: accent; radius: 0
+                        weight: 1; padding: [7, 2]; background: accent; radius: 0
                         onTap: terminal("tmux attach -t ${sh(s.id)}")
-                        Text { text: "ATTACH"; font: pixelBold; fontSize: 8; color: background; align: center }
+                        Text { text: "ATTACH"; font: pixelBold; fontSize: 7; color: background; align: center }
                       }
                       Box {
-                        weight: 1; padding: [7, 4]; background: alpha(blue, 0.18); border: 1; borderColor: alpha(blue, 0.55); radius: 0
+                        weight: 1; padding: [7, 2]; background: alpha(blue, 0.18); border: 1; borderColor: alpha(blue, 0.55); radius: 0
                         onTap: { run("orca-hub checkpoint-session ${sh(s.id)}"); lastNotice = "Checkpointed ${s.project}/${s.branch}"; refresh() }
-                        Text { text: "SAVE"; font: pixelBold; fontSize: 8; color: bright_blue; align: center }
+                        Text { text: "SAVE"; font: pixelBold; fontSize: 7; color: bright_blue; align: center }
                       }
                       Box {
-                        weight: 1; padding: [7, 4]; background: alpha(green, 0.18); border: 1; borderColor: alpha(green, 0.55); radius: 0
+                        weight: 1; padding: [7, 2]; background: alpha(green, 0.18); border: 1; borderColor: alpha(green, 0.55); radius: 0
                         onTap: { run("orca-hub publish-session ${sh(s.id)}"); lastNotice = "Published ${s.branch} -> main"; refresh() }
-                        Text { text: "PUB"; font: pixelBold; fontSize: 8; color: green; align: center }
+                        Text { text: "PUB"; font: pixelBold; fontSize: 7; color: green; align: center }
                       }
                       Box {
-                        weight: 1; padding: [7, 4]; background: alpha(purple, 0.18); border: 1; borderColor: alpha(purple, 0.55); radius: 0
-                        onTap: sendTarget = s.id
-                        Text { text: "MSG"; font: pixelBold; fontSize: 8; color: bright_magenta; align: center }
+                        weight: 1; padding: [7, 2]; background: alpha(cyan, 0.18); border: 1; borderColor: alpha(cyan, 0.55); radius: 0
+                        onTap: { carryTarget = s.id; sendTarget = "" }
+                        Text { text: "CARRY"; font: pixelBold; fontSize: 7; color: bright_cyan; align: center }
                       }
                       Box {
-                        weight: 1; padding: [7, 4]; background: alpha(red, 0.18); border: 1; borderColor: alpha(red, 0.55); radius: 0
+                        weight: 1; padding: [7, 2]; background: alpha(purple, 0.18); border: 1; borderColor: alpha(purple, 0.55); radius: 0
+                        onTap: { sendTarget = s.id; carryTarget = "" }
+                        Text { text: "MSG"; font: pixelBold; fontSize: 7; color: bright_magenta; align: center }
+                      }
+                      Box {
+                        weight: 1; padding: [7, 2]; background: alpha(red, 0.18); border: 1; borderColor: alpha(red, 0.55); radius: 0
                         onTap: { run("orca-hub stop ${sh(s.id)}"); lastNotice = "Stopped ${s.id}"; refresh() }
-                        Text { text: "STOP"; font: pixelBold; fontSize: 8; color: red; align: center }
+                        Text { text: "STOP"; font: pixelBold; fontSize: 7; color: red; align: center }
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Inline Magpie-style Cross-Agent Carry Picker
+              if carryTarget != "" {
+                Box {
+                  fill: width
+                  padding: 10
+                  background: alpha(surface, 0.96)
+                  border: 1
+                  borderColor: bright_cyan
+                  radius: 0
+                  Column {
+                    gap: 8
+                    Row {
+                      align: center
+                      Text { text: "CARRY ${carryTarget} TO:"; font: pixelBold; fontSize: 9; color: bright_cyan; weight: 1; maxLines: 1 }
+                      Text { text: "CLOSE"; font: pixel; fontSize: 8; color: muted; onTap: carryTarget = "" }
+                    }
+                    Grid {
+                      columns: 3
+                      gap: 5
+                      for ag in ["claude", "codex", "agy", "kimi", "pi", "grok"] {
+                        Box {
+                          padding: [6, 4]
+                          background: alpha(cyan, 0.16)
+                          border: 1
+                          borderColor: alpha(cyan, 0.5)
+                          radius: 0
+                          onTap: { run("orca-hub carry ${sh(carryTarget)} --to ${sh(ag)}"); lastNotice = "Carried ${carryTarget} -> @${ag}"; carryTarget = ""; refresh() }
+                          Text { text: "-> ${upper(ag)}"; font: pixelBold; fontSize: 8; color: bright_cyan; align: center }
+                        }
                       }
                     }
                   }
@@ -877,6 +951,32 @@ widget "orca hub" {
               }
             }
 
+            if launchMode == "dispatch" {
+              Row {
+                gap: 6
+                Box {
+                  weight: 1
+                  padding: [6, 4]
+                  background: runStyle == "auto" ? alpha(green, 0.2) : alpha(surface, 0.9)
+                  border: 1
+                  borderColor: runStyle == "auto" ? green : border
+                  radius: 0
+                  onTap: runStyle = "auto"
+                  Text { text: "AUTO-RUN WAVE 1"; font: pixelBold; fontSize: 8; color: runStyle == "auto" ? green : muted; align: center }
+                }
+                Box {
+                  weight: 1
+                  padding: [6, 4]
+                  background: runStyle == "plan_only" ? alpha(yellow, 0.2) : alpha(surface, 0.9)
+                  border: 1
+                  borderColor: runStyle == "plan_only" ? yellow : border
+                  radius: 0
+                  onTap: runStyle = "plan_only"
+                  Text { text: "REVIEW PLAN FIRST"; font: pixelBold; fontSize: 8; color: runStyle == "plan_only" ? yellow : muted; align: center }
+                }
+              }
+            }
+
             Box {
               fill: width
               padding: 14
@@ -888,23 +988,80 @@ widget "orca hub" {
                 if len(picked) > 0 {
                   let projArg = selProject == "-" ? "" : activeProject
                   if launchMode == "dispatch" && trim(taskDraft) != "" {
-                    run("orca-hub dispatch --goal ${sh(trim(taskDraft))} --agents ${sh(join(picked, ","))} --project ${sh(projArg)}")
-                    lastNotice = "Auto-dispatched ${len(picked)} agents with Arrow bus (${join(picked, ", ")})"
+                    if runStyle == "plan_only" {
+                      run("orca-hub dispatch --goal ${sh(trim(taskDraft))} --agents ${sh(join(picked, ","))} --project ${sh(projArg)} --plan-only")
+                      lastNotice = "DAG plan ready on Task Board — review & tap START WAVE 1"
+                    } else {
+                      run("orca-hub dispatch --goal ${sh(trim(taskDraft))} --agents ${sh(join(picked, ","))} --project ${sh(projArg)}")
+                      lastNotice = "Auto-dispatched DAG to ${len(picked)} agents (${join(picked, ", ")})"
+                      tab = "sessions"
+                    }
                   } else {
                     run("orca-hub fanout --agents ${sh(join(picked, ","))} --project ${sh(projArg)} --task ${sh(taskDraft)}")
                     lastNotice = "Launched ${len(picked)} agents in parallel (${join(picked, ", ")})"
+                    tab = "sessions"
                   }
                   taskDraft = ""
-                  tab = "sessions"
                   refresh()
                 }
               }
               Text {
-                text: len(picked) > 0 ? (launchMode == "dispatch" ? "[ >> AUTO-DISPATCH TO ${len(picked)} AGENTS ]" : "[ >> FAN-OUT TO ${len(picked)} AGENTS ]") : "SELECT AT LEAST ONE AGENT"
+                text: len(picked) > 0 ? (launchMode == "dispatch" ? (runStyle == "plan_only" ? "[ >> PLAN DAG ON BOARD (${len(picked)}) ]" : "[ >> AUTO-DISPATCH TO ${len(picked)} AGENTS ]") : "[ >> FAN-OUT TO ${len(picked)} AGENTS ]") : "SELECT AT LEAST ONE AGENT"
                 font: pixelBold
                 fontSize: 10
                 color: len(picked) > 0 ? background : muted
                 align: center
+              }
+            }
+
+            // Live DAG Task Board Preview (Waves + Seen Cursor + Start button)
+            if activeTeam != null {
+              Box {
+                fill: width
+                padding: 10
+                background: alpha(surface, 0.94)
+                border: 1
+                borderColor: alpha(purple, 0.7)
+                radius: 0
+                Column {
+                  gap: 8
+                  Row {
+                    align: center
+                    Text { text: "DAG BOARD // ${upper(activeTeam.team_id)} (C=${board.cursor ?? 0})"; font: pixelBold; fontSize: 9; color: bright_magenta; weight: 1; maxLines: 1 }
+                    if activeTeam.status == "planned" {
+                      Box {
+                        width: 82
+                        padding: [4, 4]
+                        background: green
+                        radius: 0
+                        onTap: { run("orca-hub start-team ${sh(activeTeam.team_id)}"); lastNotice = "Started Wave 1 for ${activeTeam.team_id}"; tab = "sessions"; refresh() }
+                        Text { text: "START W1"; font: pixelBold; fontSize: 8; color: background; align: center }
+                      }
+                    }
+                  }
+                  Text { text: activeTeam.goal ?? ""; font: mono; fontSize: 9; color: muted; maxLines: 2 }
+                  for tk in boardTasks key tk.task_id {
+                    Row {
+                      gap: 6
+                      align: center
+                      Box {
+                        width: 30
+                        padding: [2, 2]
+                        background: alpha(blue, 0.2)
+                        radius: 0
+                        Text { text: "W${tk.wave ?? 1}"; font: pixelBold; fontSize: 7; color: bright_blue; align: center }
+                      }
+                      Text { text: "${tk.task_id} @${tk.agent} [${tk.role}]"; font: pixelBold; fontSize: 8; color: foreground; weight: 1; maxLines: 1 }
+                      Box {
+                        width: 54
+                        padding: [2, 2]
+                        background: alpha(tk.status == "done" ? green : tk.status == "running" ? cyan : tk.status == "ready" ? yellow : border, 0.2)
+                        radius: 0
+                        Text { text: upper(tk.status ?? "WAIT"); font: pixelBold; fontSize: 7; color: tk.status == "done" ? green : tk.status == "running" ? bright_cyan : tk.status == "ready" ? yellow : muted; align: center }
+                      }
+                    }
+                  }
+                }
               }
             }
           }

@@ -41,6 +41,7 @@ SKIP_NAMES = {
     ".orca-meta.json",
     ".orca-brief.md",
     ".orca-inbox.jsonl",
+    ".orca-carry-context.md",
     "__pycache__",
     ".DS_Store",
 }

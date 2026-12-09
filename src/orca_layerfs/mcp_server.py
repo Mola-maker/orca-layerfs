@@ -1,0 +1,397 @@
+"""Unified Zero-Dependency stdio MCP Server (`orca-hub mcp`).
+
+Auto-injected into every isolated agent session by `agentenv.py`, giving ALL 9
+coding agents one consistent MCP tool surface modeled after Magpie's MCP Router,
+Memory, and Fast Tools plus LayerFS-Arrow and the Cumora DAG Task Board/Bus:
+
+- LayerFS: `layerfs_status`, `layerfs_diff`, `layerfs_checkpoint`, `layerfs_publish`
+- DAG Board (seen-cursor gate): `orca_board_list`, `orca_board_claim`, `orca_board_complete`
+- Arrow Message Bus: `orca_bus_say`, `orca_bus_dm`, `orca_bus_handoff`, `orca_bus_inbox`
+- Shared Memory: `memory_search`, `memory_save`
+- Magpie Fast Tools: `fast_batch_search`, `fast_run_checks`
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import fnmatch
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+OUT_CAP = 8000  # Magpie fasttools 8 KB cap per MCP response
+
+TOOLS_SPEC: list[dict[str, Any]] = [
+    {
+        "name": "layerfs_status",
+        "description": "Show Apache Arrow + Parquet + ZSTD LayerFS store summary, projects, branches, and dedup ratio.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "layerfs_diff",
+        "description": "Fast stat-indexed diff of current LayerFS workspace against branch head.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project": {"type": "string"}, "branch": {"type": "string"}},
+        },
+    },
+    {
+        "name": "layerfs_checkpoint",
+        "description": "Save current workspace edits into an immutable Apache Arrow manifest + ZSTD packfile commit.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message": {"type": "string"},
+                "project": {"type": "string"},
+                "branch": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "layerfs_publish",
+        "description": "3-way conflict-checked publish of current branch onto main (refuses stale clobbers unless force=true).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "branch": {"type": "string"},
+                "force": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "orca_board_list",
+        "description": "List active DAG task board items, dependency waves, and current seen_cursor.",
+        "inputSchema": {"type": "object", "properties": {"team_id": {"type": "string"}}},
+    },
+    {
+        "name": "orca_board_claim",
+        "description": "Claim a ready DAG task. Pass seen_cursor from orca_board_list to enforce Cumora freshness gate.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["task_id"],
+            "properties": {
+                "team_id": {"type": "string"},
+                "task_id": {"type": "string"},
+                "seen_cursor": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "orca_board_complete",
+        "description": "Mark your DAG task complete (auto-checkpoints LayerFS, unlocks & launches downstream dependent waves).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["task_id"],
+            "properties": {
+                "team_id": {"type": "string"},
+                "task_id": {"type": "string"},
+                "summary": {"type": "string"},
+                "failed": {"type": "boolean"},
+                "seen_cursor": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "orca_bus_say",
+        "description": "Broadcast a message to all teammates on the Apache Arrow IPC message bus.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["body"],
+            "properties": {"body": {"type": "string"}, "poke": {"type": "boolean"}},
+        },
+    },
+    {
+        "name": "orca_bus_dm",
+        "description": "Direct-message a teammate agent or session (wakes them if idle).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["to", "body"],
+            "properties": {"to": {"type": "string"}, "body": {"type": "string"}, "poke": {"type": "boolean"}},
+        },
+    },
+    {
+        "name": "orca_bus_handoff",
+        "description": "Checkpoint your LayerFS branch and hand off the commit ID to a teammate on the Arrow bus.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["to", "body"],
+            "properties": {"to": {"type": "string"}, "body": {"type": "string"}},
+        },
+    },
+    {
+        "name": "orca_bus_inbox",
+        "description": "Read incoming messages addressed to you or the whole squad from the Arrow message bus.",
+        "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer"}}},
+    },
+    {
+        "name": "memory_search",
+        "description": "Search shared cross-agent memory (global rules, preferences, project facts).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+        },
+    },
+    {
+        "name": "memory_save",
+        "description": "Save a reusable fact, rule, preference, or procedure to cross-agent shared memory.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["text"],
+            "properties": {
+                "text": {"type": "string"},
+                "kind": {"type": "string", "enum": ["profile", "preference", "rule", "reference", "fact", "procedure", "episode"]},
+                "scope": {"type": "string"},
+                "pinned": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "fast_batch_search",
+        "description": "Magpie fasttools-style batched regex/text search across workspace files in one call (up to 10 queries).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["queries"],
+            "properties": {
+                "queries": {"type": "array", "items": {"type": "string"}},
+                "glob": {"type": "string"},
+                "cwd": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "fast_run_checks",
+        "description": "Magpie fasttools-style parallel command runner (up to 6 checks); returns only failed outputs cleanly.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["commands"],
+            "properties": {
+                "commands": {"type": "array", "items": {"type": "string"}},
+                "cwd": {"type": "string"},
+                "timeout_s": {"type": "integer"},
+            },
+        },
+    },
+]
+
+
+def _fast_batch_search(queries: list[str], cwd: str, glob_pat: str = "") -> dict[str, Any]:
+    root = Path(cwd or os.environ.get("LAYERFS_WORKSPACE") or os.getcwd()).resolve()
+    patterns = [(q, re.compile(q, re.MULTILINE)) for q in queries[:10] if q]
+    hits: dict[str, list[str]] = {q: [] for q, _ in patterns}
+    skip = {".git", ".tmp", ".cache", "node_modules", "__pycache__"}
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip]
+        for fn in filenames:
+            if glob_pat and not fnmatch.fnmatch(fn, glob_pat):
+                continue
+            fp = Path(dirpath) / fn
+            try:
+                if fp.stat().st_size > 512 * 1024:
+                    continue
+                txt = fp.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            rel = str(fp.relative_to(root))
+            for q, rx in patterns:
+                if len(hits[q]) >= 15:
+                    continue
+                for m in rx.finditer(txt):
+                    line_no = txt.count("\n", 0, m.start()) + 1
+                    line_start = txt.rfind("\n", 0, m.start()) + 1
+                    line_end = txt.find("\n", m.end())
+                    line_txt = txt[line_start : (line_end if line_end >= 0 else len(txt))].strip()[:120]
+                    hits[q].append(f"{rel}:{line_no}: {line_txt}")
+                    if len(hits[q]) >= 15:
+                        break
+    return {"ok": True, "root": str(root), "results": hits}
+
+
+def _run_one_check(cmd: str, cwd: str, timeout_s: int) -> dict[str, Any]:
+    proc = subprocess.Popen(
+        ["bash", "-lc", cmd],
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, _ = proc.communicate(timeout=timeout_s)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        out, _ = proc.communicate()
+        code = 124
+    if code == 0:
+        return {"cmd": cmd, "ok": True, "code": 0}
+    tail = "\n".join((out or "").splitlines()[-40:])[-2400:]
+    return {"cmd": cmd, "ok": False, "code": code, "tail": tail}
+
+
+def _fast_run_checks(commands: list[str], cwd: str, timeout_s: int = 30) -> dict[str, Any]:
+    work = cwd or os.environ.get("LAYERFS_WORKSPACE") or os.getcwd()
+    cmds = [c for c in commands[:6] if c.strip()]
+    results: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, max(1, len(cmds)))) as pool:
+        futs = [pool.submit(_run_one_check, c, work, min(max(timeout_s, 3), 120)) for c in cmds]
+        for fut in futs:
+            results.append(fut.result())
+    return {"ok": all(r["ok"] for r in results), "checks": results}
+
+
+def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    from .orchestrator import OrcaOrchestrator
+
+    orca = OrcaOrchestrator()
+    env_proj = os.environ.get("LAYERFS_PROJECT", "")
+    env_branch = os.environ.get("LAYERFS_BRANCH", "")
+    env_team = os.environ.get("ORCA_TEAM", "")
+    env_agent = os.environ.get("ORCA_AGENT", "agent")
+    env_ws = os.environ.get("LAYERFS_WORKSPACE", os.getcwd())
+
+    if name == "layerfs_status":
+        return orca.store.summary()
+    if name == "layerfs_diff":
+        return orca.store.diff_workspace(args.get("project") or env_proj, args.get("branch") or env_branch)
+    if name == "layerfs_checkpoint":
+        return orca.store.checkpoint(
+            args.get("project") or env_proj,
+            args.get("branch") or env_branch,
+            message=args.get("message") or "mcp checkpoint",
+            author=env_agent,
+        )
+    if name == "layerfs_publish":
+        return orca.store.publish(
+            args.get("project") or env_proj,
+            args.get("branch") or env_branch,
+            force=bool(args.get("force", False)),
+            author=env_agent,
+        )
+    if name == "orca_board_list":
+        tid = args.get("team_id") or env_team
+        if tid:
+            team = orca.board.get_team(tid)
+            return {"ok": team is not None, "team": team, "cursor": orca.board.fast_summary()["cursor"]}
+        return orca.board.fast_summary()
+    if name == "orca_board_claim":
+        return orca.board.claim_task(
+            team_id=args.get("team_id") or env_team,
+            task_id=args["task_id"],
+            actor=env_agent,
+            seen_cursor=args.get("seen_cursor"),
+        )
+    if name == "orca_board_complete":
+        return orca.complete_task(
+            team_id=args.get("team_id") or env_team,
+            task_id=args["task_id"],
+            summary=args.get("summary", ""),
+            failed=bool(args.get("failed", False)),
+            seen_cursor=args.get("seen_cursor"),
+        )
+    if name == "orca_bus_say":
+        return orca.say(args["body"], poke=bool(args.get("poke", False)))
+    if name == "orca_bus_dm":
+        return orca.dm(args["to"], args["body"], poke=bool(args.get("poke", False)))
+    if name == "orca_bus_handoff":
+        return orca.handoff(args["to"], args["body"])
+    if name == "orca_bus_inbox":
+        return {"ok": True, "messages": orca.inbox(limit=int(args.get("limit", 20)))}
+    if name == "memory_search":
+        return {
+            "ok": True,
+            "memories": orca.memory.search(
+                query=args.get("query", ""),
+                project=env_proj,
+                agent=env_agent,
+                limit=int(args.get("limit", 12)),
+            ),
+        }
+    if name == "memory_save":
+        saved = orca.memory.save(
+            text=args["text"],
+            kind=args.get("kind", "fact"),
+            scope=args.get("scope", ""),
+            project=env_proj,
+            origin="agent",
+            pinned=bool(args.get("pinned", False)),
+        )
+        return {"ok": True, "memory": saved}
+    if name == "fast_batch_search":
+        return _fast_batch_search(args.get("queries") or [], cwd=args.get("cwd") or env_ws, glob_pat=args.get("glob", ""))
+    if name == "fast_run_checks":
+        return _fast_run_checks(args.get("commands") or [], cwd=args.get("cwd") or env_ws, timeout_s=int(args.get("timeout_s", 30)))
+
+    raise KeyError(f"unknown tool: {name}")
+
+
+def serve_stdio() -> int:
+    """Run JSON-RPC 2.0 MCP server over stdin/stdout (newline-delimited JSON)."""
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        req_id = req.get("id")
+        method = req.get("method", "")
+        params = req.get("params") or {}
+
+        # Notifications have no id -> no reply
+        if req_id is None and method.startswith("notifications/"):
+            continue
+
+        try:
+            if method == "initialize":
+                result = {
+                    "protocolVersion": params.get("protocolVersion") or "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "orca-hub", "version": "0.3.0"},
+                    "instructions": (
+                        "Unified Orca × LayerFS-Arrow MCP hub: use layerfs_* for zero-copy checkpoints/publish, "
+                        "orca_board_* for DAG task coordination with seen_cursor freshness gate, orca_bus_* for "
+                        "inter-agent messaging/handoff, memory_* for shared cross-agent memory, and fast_* for "
+                        "batched workspace search and parallel verification."
+                    ),
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": TOOLS_SPEC}
+            elif method == "tools/call":
+                tname = params.get("name", "")
+                targs = params.get("arguments") or {}
+                if isinstance(targs, str):
+                    targs = json.loads(targs)
+                ans = handle_tool_call(tname, targs)
+                text = json.dumps(ans, ensure_ascii=False, indent=2)
+                if len(text) > OUT_CAP:
+                    text = text[:OUT_CAP] + f"\n... [truncated {len(text) - OUT_CAP} bytes]"
+                result = {
+                    "content": [{"type": "text", "text": text}],
+                    "isError": isinstance(ans, dict) and ans.get("ok") is False and not ans.get("held"),
+                }
+            else:
+                resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+                continue
+
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
+        except Exception as exc:
+            resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+
+        sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    return 0

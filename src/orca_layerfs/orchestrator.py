@@ -23,7 +23,9 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .arrow_store import ArrowLayerFS
+    from .board import ArrowTaskBoard
     from .bus import ArrowMessageBus
+    from .memory import SharedMemory
     from .telemetry import ArrowTelemetry
 
 DEFAULT_HOME = Path(os.environ.get("ORCA_LAYERFS_HOME", str(Path.home() / ".local/share/orca-layerfs")))
@@ -156,10 +158,13 @@ class OrcaOrchestrator:
         self._store: ArrowLayerFS | None = None
         self._telemetry: ArrowTelemetry | None = None
         self._bus: ArrowMessageBus | None = None
+        self._board: ArrowTaskBoard | None = None
+        self._memory: SharedMemory | None = None
         self.sessions_meta_path = self.home / "sessions.json"
         self.teams_meta_path = self.home / "teams.json"
         self.summary_cache_path = self.home / "summary_cache.json"
         self.bus_recent_path = self.home / "bus/recent.json"
+        self.board_state_path = self.home / "board/state.json"
         self.hud_cache_path = Path.home() / ".cache/orca-layerfs/hud.json"
         self.hud_cache_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -169,6 +174,20 @@ class OrcaOrchestrator:
             from .bus import ArrowMessageBus
             self._bus = ArrowMessageBus(self.home)
         return self._bus
+
+    @property
+    def board(self) -> ArrowTaskBoard:
+        if self._board is None:
+            from .board import ArrowTaskBoard
+            self._board = ArrowTaskBoard(self.home)
+        return self._board
+
+    @property
+    def memory(self) -> SharedMemory:
+        if self._memory is None:
+            from .memory import SharedMemory
+            self._memory = SharedMemory(self.home)
+        return self._memory
 
     @property
     def store(self) -> ArrowLayerFS:
@@ -281,20 +300,27 @@ class OrcaOrchestrator:
             tail_joined = "\n".join(tail[-4:])
             last_line = tail[-1][:96] if tail else (pane_title or cur_cmd)
 
-            # Classify live state
+            # Magpie-inspired bottom-of-screen Dialog & per-agent state analysis
+            from .tuidrive import analyze_screen, auto_answer_safe_trust
+
             has_child_proc = len(cmds) > 1 or (cur_cmd.lower() not in SHELL_NAMES and cur_cmd != "")
-            if dead:
-                state = "done" if dead_code == 0 else "error"
-            elif NEEDS_YOU_RE.search(tail_joined):
-                state = "needs_you"
-            elif has_child_proc and (WORKING_RE.search(tail_joined) or detected_agent != "shell"):
-                # Distinguish waiting at prompt vs actively working
-                if tail and re.search(r"(^[\s]*[>❯›$#]\s*$|^.*@.*[:~].*[$#]\s*$)", tail[-1]):
-                    state = "idle"
-                else:
-                    state = "working"
-            else:
-                state = "idle"
+            analysis = analyze_screen(
+                agent=detected_agent,
+                tail_lines=tail,
+                has_child_proc=has_child_proc,
+                dead=dead,
+                dead_code=dead_code,
+                fallback_title=pane_title or cur_cmd,
+            )
+            # Tiered auto-responder: auto-accept SAFE workspace trust dialogs inside
+            # Orca-managed isolated LayerFS workspaces; NEVER auto-accept permission dialogs!
+            if analysis.dialog_kind == "safe_trust" and sname in meta:
+                auto_answer_safe_trust(sname)
+                analysis.state = "working"
+                analysis.dialog_kind = ""
+
+            state = analysis.state
+            last_line = analysis.last_line
 
             project = smeta.get("project", "")
             branch = smeta.get("branch", "")
@@ -314,9 +340,12 @@ class OrcaOrchestrator:
                 "project": project or Path(cur_path).name,
                 "branch": branch or "-",
                 "team_id": smeta.get("team_id", ""),
+                "task_id": smeta.get("task_id", ""),
                 "role": smeta.get("role", ""),
                 "task": smeta.get("task", ""),
                 "state": state,
+                "dialog_kind": analysis.dialog_kind,
+                "dialog_prompt": analysis.dialog_prompt,
                 "rss_kb": rss_kb,
                 "rss_mb": round(rss_kb / 1024.0, 1),
                 "uptime": _fmt_uptime(created_ts, now_ts),
@@ -356,33 +385,35 @@ class OrcaOrchestrator:
         workspace: str,
         task: str,
         session_name: str,
-        project: str,
-        branch: str,
-        team_id: str = "",
-        role: str = "",
+        env_info: dict[str, Any],
+        resume_cmd: str = "",
     ) -> str:
         spec = AGENT_BY_KEY.get(agent_key)
-        env_prefix = (
-            f"export ORCA_SESSION={shlex.quote(session_name)} "
-            f"ORCA_AGENT={shlex.quote(agent_key)} "
-            f"ORCA_TEAM={shlex.quote(team_id)} "
-            f"ORCA_ROLE={shlex.quote(role)} "
-            f"LAYERFS_PROJECT={shlex.quote(project)} "
-            f"LAYERFS_BRANCH={shlex.quote(branch)} "
-            f"LAYERFS_WORKSPACE={shlex.quote(workspace)}; "
-            f"cd {shlex.quote(workspace)} && "
-        )
+        unset_vars = env_info.get("unset") or []
+        env_map = env_info.get("env") or {}
+        parts: list[str] = []
+        if unset_vars:
+            parts.append("unset " + " ".join(unset_vars))
+        if env_map:
+            exports = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in env_map.items())
+            parts.append(f"export {exports}")
+        parts.append(f"cd {shlex.quote(workspace)}")
+        prefix = "; ".join(parts) + " && "
+
+        if resume_cmd:
+            return prefix + f"{resume_cmd}; echo '[orca] exited ($?)'; exec bash"
+
         if not spec:
             if task:
-                return env_prefix + f"{task}; exec bash"
-            return env_prefix + "exec bash"
+                return prefix + f"{task}; exec bash"
+            return prefix + "exec bash"
 
         binary = shutil.which(spec["bin"]) or spec["bin"]
         if task and spec["prompt_mode"] == "arg":
             cmd = f"{shlex.quote(binary)} {shlex.quote(task)}"
         else:
             cmd = shlex.quote(binary)
-        return env_prefix + f"{cmd}; echo '[orca] exited ($?)'; exec bash"
+        return prefix + f"{cmd}; echo '[orca] exited ($?)'; exec bash"
 
     def spawn(
         self,
@@ -395,9 +426,14 @@ class OrcaOrchestrator:
         auto_fork: bool = True,
         team_id: str = "",
         role: str = "",
+        task_id: str = "",
         brief_md: str = "",
+        resume_cmd: str = "",
+        session_override: str = "",
     ) -> dict[str, Any]:
-        """Launch a single agent in an isolated LayerFS branch workspace + persistent tmux session."""
+        """Launch a single agent in a hybrid-isolated agentenv + LayerFS branch + tmux session."""
+        from .agentenv import prepare_session_env
+
         t0 = time.perf_counter()
         agent = agent.strip().lower()
         short_id = uuid.uuid4().hex[:4]
@@ -427,10 +463,23 @@ class OrcaOrchestrator:
 
         safe_proj = re.sub(r"[^a-zA-Z0-9_-]", "-", project or "local")[:16]
         safe_agent = re.sub(r"[^a-zA-Z0-9_-]", "-", agent)[:12]
-        session_name = f"orca-{safe_proj}-{safe_agent}-{short_id}"
+        session_name = session_override or f"orca-{safe_proj}-{safe_agent}-{short_id}"
+
+        # Magpie-style hybrid layered environment isolation + auto MCP injection
+        env_info = prepare_session_env(
+            store_home=self.home,
+            session_name=session_name,
+            agent_key=agent,
+            workspace=workspace,
+            project=project,
+            branch=branch,
+            team_id=team_id,
+            role=role,
+            task_id=task_id,
+        )
 
         launch_cmd = self._build_launch_cmd(
-            agent, workspace, task, session_name, project, branch, team_id=team_id, role=role
+            agent, workspace, task, session_name, env_info=env_info, resume_cmd=resume_cmd
         )
         res = subprocess.run(
             ["tmux", "new-session", "-d", "-s", session_name, "-c", workspace, "bash", "-lc", launch_cmd],
@@ -442,12 +491,19 @@ class OrcaOrchestrator:
 
         subprocess.run(["tmux", "set-option", "-t", session_name, "remain-on-exit", "on"], capture_output=True)
 
-        # For TUI agents that don't take a positional prompt, send task after brief settle
+        # For TUI agents that don't take a positional prompt, deliver via bracketed paste after settle
         spec = AGENT_BY_KEY.get(agent)
-        if task and spec and spec["prompt_mode"] == "send":
-            # Non-blocking delayed send via background shell so spawn returns immediately
-            send_cmd = f"sleep 2.2 && tmux send-keys -t {shlex.quote(session_name)} -l {shlex.quote(task)} && tmux send-keys -t {shlex.quote(session_name)} Enter"
-            subprocess.Popen(["bash", "-c", send_cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if task and not resume_cmd and spec and spec["prompt_mode"] == "send":
+            paste_py = (
+                "import sys, time; sys.path.insert(0, '/root/orca-layerfs/src'); "
+                "from orca_layerfs.tuidrive import send_bracketed_paste; "
+                "time.sleep(2.4); send_bracketed_paste(sys.argv[1], sys.argv[2], submit=True)"
+            )
+            subprocess.Popen(
+                ["python3", "-c", paste_py, session_name, task],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
 
         meta = self._read_meta()
         meta[session_name] = {
@@ -456,8 +512,11 @@ class OrcaOrchestrator:
             "branch": branch,
             "workspace": workspace,
             "team_id": team_id,
+            "task_id": task_id,
             "role": role,
             "task": task,
+            "iso_dir": env_info.get("iso_dir", ""),
+            "mcp_config": env_info.get("mcp_config", ""),
             "created_at_ms": _now_ms(),
         }
         self._write_meta(meta)
@@ -468,12 +527,87 @@ class OrcaOrchestrator:
             "agent": agent,
             "role": role,
             "team_id": team_id,
+            "task_id": task_id,
             "project": project,
             "branch": branch,
             "workspace": workspace,
+            "iso_dir": env_info.get("iso_dir", ""),
+            "linked_creds": env_info.get("linked_creds", []),
+            "mcp_config": env_info.get("mcp_config", ""),
             "task": task,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+
+    def _launch_ready_tasks(self, team_id: str, cwd: str = "") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Launch all DAG tasks currently marked `ready` in a team (in parallel)."""
+        from .dispatcher import render_agent_brief
+        from .memory import workspace_snapshot
+
+        team = self.board.get_team(team_id)
+        if not team:
+            raise KeyError(f"team not found: {team_id}")
+        project = team.get("project", "")
+        from_branch = team.get("from_branch", "main")
+        goal = team.get("goal", "")
+        roster = team.get("tasks", [])
+        cur = int(team.get("cursor", 0))
+        ready = [t for t in roster if t.get("status") == "ready"]
+        if not ready:
+            return [], []
+
+        by_id = {t["task_id"]: t for t in roster}
+
+        def _launch_one(entry: dict[str, Any]) -> dict[str, Any]:
+            # If this is Wave 2+ and an upstream task produced a branch/commit, fork from it!
+            parent_branch = from_branch
+            deps = entry.get("depends_on") or []
+            if project and deps:
+                up = by_id.get(deps[0])
+                if up and up.get("branch"):
+                    parent_branch = up["branch"]
+
+            ws_hint = str(self.store._workspace_dir(project, entry["branch"])) if project else (cwd or str(Path.home()))
+            mem_digest = self.memory.build_digest(project=project, agent=entry["agent"])
+            ws_snap = workspace_snapshot(ws_hint, project=project, branch=entry["branch"])
+            brief_md, prompt = render_agent_brief(
+                team_id=team_id,
+                goal=goal,
+                my_entry=entry,
+                roster=roster,
+                project=project,
+                branch=entry["branch"],
+                workspace=ws_hint,
+                memory_digest=mem_digest,
+                ws_snapshot=ws_snap,
+                board_cursor=cur,
+            )
+            res = self.spawn(
+                agent=entry["agent"],
+                project=project,
+                branch=entry["branch"],
+                from_branch=parent_branch,
+                task=prompt,
+                cwd=cwd,
+                auto_fork=True,
+                team_id=team_id,
+                role=entry["role"],
+                task_id=entry["task_id"],
+                brief_md=brief_md,
+            )
+            self.board.mark_running(team_id, entry["task_id"], res["session"], actor=entry["agent"])
+            return res
+
+        results: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(ready))) as pool:
+            futs = {pool.submit(_launch_one, r): r for r in ready}
+            for fut in concurrent.futures.as_completed(futs):
+                r = futs[fut]
+                try:
+                    results.append(fut.result())
+                except Exception as exc:
+                    errors.append({"task_id": r["task_id"], "agent": r["agent"], "error": str(exc)})
+        return results, errors
 
     def dispatch(
         self,
@@ -483,10 +617,10 @@ class OrcaOrchestrator:
         from_branch: str = "main",
         cwd: str = "",
         planner: str = "fast",
+        plan_only: bool = False,
     ) -> dict[str, Any]:
-        """Auto-decompose a single goal into specialized per-agent subtasks, fork branches,
-        post squad plan to the Apache Arrow message bus, and launch all agents in parallel."""
-        from .dispatcher import build_fast_plan, build_llm_plan, render_agent_brief
+        """Decompose goal into a DAG Task Board, post squad plan on Arrow Bus, and launch Wave 1 (unless plan_only)."""
+        from .dispatcher import build_fast_plan, build_llm_plan
 
         t0 = time.perf_counter()
         clean_agents = [a.strip().lower() for a in agents if a.strip()]
@@ -511,81 +645,212 @@ class OrcaOrchestrator:
             plan = build_fast_plan(goal, clean_agents, project_files)
 
         team_id = f"t-{uuid.uuid4().hex[:4]}"
-        roster: list[dict[str, str]] = []
+        roster: list[dict[str, Any]] = []
         for idx, item in enumerate(plan):
             ag = item["agent"]
             br = f"{team_id}-{ag}" if project else ""
-            # Avoid duplicate branch names if the same agent appears twice
             if project and any(r["branch"] == br for r in roster):
                 br = f"{team_id}-{ag}-{idx + 1}"
             roster.append({
+                "task_id": item.get("task_id") or f"T{idx + 1}",
                 "agent": ag,
                 "role": item["role"],
+                "title": item.get("title") or item["subtask"][:56],
                 "subtask": item["subtask"],
+                "depends_on": item.get("depends_on") or [],
+                "files_scope": item.get("files_scope") or [],
                 "branch": br,
             })
 
-        # Post the squad plan onto the Apache Arrow Message Bus
-        summary_lines = " | ".join(f"@{r['agent']}({r['role']})" for r in roster)
+        team_obj = self.board.create_team_plan(
+            team_id=team_id,
+            goal=goal.strip(),
+            project=project,
+            from_branch=from_branch,
+            tasks=roster,
+            mode="plan_only" if plan_only else "auto",
+        )
+
+        summary_lines = " | ".join(f"{t['task_id']}:@{t['agent']}({t['role']},W{t['wave']})" for t in team_obj["tasks"])
         self.bus.post(
             sender="coordinator",
             sender_agent="orca",
             recipient="all",
             kind="plan",
-            body=f"Team {team_id} dispatched ({summary_lines}): {goal.strip()}",
+            body=f"Team {team_id} {'planned' if plan_only else 'dispatched'} ({summary_lines}): {goal.strip()}",
             team_id=team_id,
             project=project,
             branch=from_branch,
         )
 
-        # Launch all agents in parallel, each with its own LayerFS branch + brief
-        results: list[dict[str, Any]] = []
+        launched: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
-
-        def _launch_one(entry: dict[str, str]) -> dict[str, Any]:
-            ws_hint = str(self.store._workspace_dir(project, entry["branch"])) if project else (cwd or str(Path.home()))
-            brief_md, prompt = render_agent_brief(
-                team_id=team_id,
-                goal=goal,
-                my_entry=entry,
-                roster=roster,
-                project=project,
-                branch=entry["branch"],
-                workspace=ws_hint,
-            )
-            return self.spawn(
-                agent=entry["agent"],
-                project=project,
-                branch=entry["branch"],
-                from_branch=from_branch,
-                task=prompt,
-                cwd=cwd,
-                auto_fork=True,
-                team_id=team_id,
-                role=entry["role"],
-                brief_md=brief_md,
-            )
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(roster))) as pool:
-            futs = {pool.submit(_launch_one, r): r for r in roster}
-            for fut in concurrent.futures.as_completed(futs):
-                r = futs[fut]
-                try:
-                    results.append(fut.result())
-                except Exception as exc:
-                    errors.append({"agent": r["agent"], "error": str(exc)})
+        if not plan_only:
+            launched, errors = self._launch_ready_tasks(team_id, cwd=cwd)
 
         return {
             "ok": len(errors) == 0,
             "team_id": team_id,
+            "mode": "plan_only" if plan_only else "auto",
             "goal": goal,
             "planner": planner,
-            "plan": roster,
-            "launched": results,
+            "cursor": team_obj["cursor"],
+            "tasks": team_obj["tasks"],
+            "launched": launched,
             "errors": errors,
-            "count": len(results),
+            "count": len(launched),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+
+    def start_team(self, team_id: str, cwd: str = "") -> dict[str, Any]:
+        """Start all ready Wave tasks of a previously planned team."""
+        launched, errors = self._launch_ready_tasks(team_id, cwd=cwd)
+        return {"ok": len(errors) == 0, "team_id": team_id, "launched": launched, "errors": errors, "count": len(launched)}
+
+    def complete_task(
+        self,
+        team_id: str,
+        task_id: str,
+        summary: str = "",
+        failed: bool = False,
+        seen_cursor: int | None = None,
+        auto_advance: bool = True,
+    ) -> dict[str, Any]:
+        """Checkpoint task's LayerFS branch, complete on Arrow Board (seen_cursor checked), and auto-launch next wave!"""
+        team = self.board.get_team(team_id)
+        if not team:
+            return {"ok": False, "error": f"team not found: {team_id}"}
+        task = next((t for t in team["tasks"] if t["task_id"] == task_id), None)
+        if not task:
+            return {"ok": False, "error": f"task not found: {team_id}/{task_id}"}
+
+        commit_id = ""
+        project = team.get("project", "")
+        branch = task.get("branch", "")
+        actor = task.get("agent") or os.environ.get("ORCA_AGENT", "agent")
+        if project and branch and not failed:
+            try:
+                cp = self.store.checkpoint(project, branch, message=f"{task_id} complete: {summary[:60]}", author=actor)
+                commit_id = cp.get("commit", "")
+            except Exception:
+                commit_id = ""
+
+        res = self.board.complete_task(
+            team_id=team_id,
+            task_id=task_id,
+            actor=actor,
+            summary=summary,
+            commit_id=commit_id,
+            failed=failed,
+            seen_cursor=seen_cursor,
+        )
+        if not res.get("ok"):
+            return res
+
+        self.bus.post(
+            sender=actor,
+            sender_agent=actor,
+            recipient="all",
+            kind="done" if not failed else "alert",
+            body=f"[{task_id} {'FAILED' if failed else 'DONE'}] {summary or 'completed'}",
+            team_id=team_id,
+            project=project,
+            branch=branch,
+            commit_id=commit_id,
+        )
+
+        wave_launched: list[dict[str, Any]] = []
+        if auto_advance and res.get("newly_ready"):
+            wave_launched, _ = self._launch_ready_tasks(team_id)
+
+        res["wave_launched"] = wave_launched
+        return res
+
+    def allow_session(self, session: str) -> dict[str, Any]:
+        from .tuidrive import respond_permission
+        return respond_permission(session, allow=True)
+
+    def deny_session(self, session: str) -> dict[str, Any]:
+        from .tuidrive import respond_permission
+        return respond_permission(session, allow=False)
+
+    def carry_session(self, session: str, to_agent: str, launch: bool = True) -> dict[str, Any]:
+        """Magpie-style cross-agent session carry: convert session transcript to target agent & resume."""
+        from .agentenv import prepare_session_env
+        from .carry import convert_session, detect_latest_session_file
+
+        meta = self._read_meta().get(session, {})
+        from_agent = meta.get("agent") or "shell"
+        workspace = meta.get("workspace") or str(Path.home())
+        project = meta.get("project", "")
+        branch = meta.get("branch", "")
+        team_id = meta.get("team_id", "")
+        role = meta.get("role", "")
+        task_id = meta.get("task_id", "")
+        iso_dir = Path(meta["iso_dir"]) if meta.get("iso_dir") else None
+
+        src_file = detect_latest_session_file(from_agent, search_root=iso_dir)
+        fallback_txt = ""
+        if not src_file:
+            # Capture tmux scrollback as fallback transcript
+            try:
+                r = subprocess.run(["tmux", "capture-pane", "-p", "-t", session, "-S", "-200"], capture_output=True, text=True, timeout=2.0)
+                fallback_txt = r.stdout if r.returncode == 0 else ""
+            except Exception:
+                fallback_txt = ""
+
+        short_id = uuid.uuid4().hex[:4]
+        new_session = f"orca-{re.sub(r'[^a-zA-Z0-9_-]', '-', project or 'carry')[:14]}-{to_agent[:10]}-{short_id}"
+        env_info = prepare_session_env(
+            store_home=self.home,
+            session_name=new_session,
+            agent_key=to_agent,
+            workspace=workspace,
+            project=project,
+            branch=branch,
+            team_id=team_id,
+            role=role,
+            task_id=task_id,
+        )
+        target_cfg = Path(env_info["iso_dir"]) if env_info.get("iso_dir") else None
+        conv = convert_session(
+            from_agent=from_agent,
+            to_agent=to_agent,
+            cwd=workspace,
+            source_file=src_file,
+            fallback_text=fallback_txt,
+            target_config_dir=target_cfg,
+        )
+
+        launched = None
+        if launch:
+            resume_cmd = conv.get("command") or ""
+            prompt = "" if resume_cmd else f"Continue the carried session from @{from_agent}. Full context is in .orca-carry-context.md."
+            launched = self.spawn(
+                agent=to_agent,
+                project=project,
+                branch=branch,
+                task=prompt,
+                cwd=workspace,
+                auto_fork=False,
+                team_id=team_id,
+                role=role,
+                task_id=task_id,
+                resume_cmd=resume_cmd,
+                session_override=new_session,
+            )
+
+        self.bus.post(
+            sender=from_agent,
+            sender_agent=from_agent,
+            recipient=to_agent,
+            kind="handoff",
+            body=f"Carried session ({conv['items']} items, {conv['format']}) from @{from_agent} -> @{to_agent}",
+            team_id=team_id,
+            project=project,
+            branch=branch,
+        )
+        return {"ok": True, "converted": conv, "launched": launched}
 
     def say(self, body: str, sender: str = "", team_id: str = "", poke: bool = False) -> dict[str, Any]:
         """Broadcast a message to all teammates via the Apache Arrow Message Bus."""
@@ -745,6 +1010,8 @@ class OrcaOrchestrator:
             except Exception:
                 cp = None
         subprocess.run(["tmux", "kill-session", "-t", session], capture_output=True)
+        from .agentenv import cleanup_session_env
+        cleanup_session_env(self.home, session)
         if session in meta:
             del meta[session]
             self._write_meta(meta)
@@ -803,6 +1070,19 @@ class OrcaOrchestrator:
                     bus_recent = list(reversed(raw_bus[-20:]))
             except Exception:
                 bus_recent = []
+        board_snap: dict[str, Any] = {"cursor": 0, "team_count": 0, "active_team": None, "teams": []}
+        if self.board_state_path.exists():
+            try:
+                raw_b = json.loads(self.board_state_path.read_text(encoding="utf-8"))
+                teams_l = sorted(raw_b.get("teams", {}).values(), key=lambda t: t.get("created_at_ms", 0), reverse=True)
+                board_snap = {
+                    "cursor": int(raw_b.get("cursor", 0)),
+                    "team_count": len(teams_l),
+                    "active_team": teams_l[0] if teams_l else None,
+                    "teams": teams_l[:3],
+                }
+            except Exception:
+                pass
         payload = {
             "ts_ms": _now_ms(),
             "counts": counts,
@@ -810,6 +1090,7 @@ class OrcaOrchestrator:
             "agents": agents,
             "layerfs": lfs,
             "bus": {"count": len(bus_recent), "recent": bus_recent},
+            "board": board_snap,
             "telemetry": {"hot_ipc_bytes": tele_hot, "parquet_bytes": tele_pq},
             "hud_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }

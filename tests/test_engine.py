@@ -10,10 +10,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from orca_layerfs.agentenv import cleanup_session_env, prepare_session_env
 from orca_layerfs.arrow_store import ArrowLayerFS
+from orca_layerfs.board import ArrowTaskBoard
 from orca_layerfs.bus import ArrowMessageBus
+from orca_layerfs.carry import convert_session, read_claude_jsonl, read_codex_jsonl
 from orca_layerfs.dispatcher import build_fast_plan, extract_subtasks, render_agent_brief
+from orca_layerfs.mcp_server import TOOLS_SPEC, _fast_batch_search, _fast_run_checks
+from orca_layerfs.memory import SharedMemory
 from orca_layerfs.telemetry import ArrowTelemetry
+from orca_layerfs.tuidrive import analyze_screen
 
 
 class TestArrowLayerFS(unittest.TestCase):
@@ -150,6 +156,119 @@ class TestArrowLayerFS(unittest.TestCase):
         brief, prompt = render_agent_brief("t-1", "Optimize storage layer", roster[0], roster, "demo", "t-1-claude", "/tmp/ws")
         self.assertIn("orca-hub handoff", brief)
         self.assertIn("@codex", prompt)
+        # Wave 2 dependency wired automatically for 3-agent single goal
+        codex_item = next(p for p in role_plan if p["agent"] == "codex")
+        self.assertEqual(codex_item["depends_on"], ["T1"])
+
+    def test_agentenv_hybrid_isolation_and_mcp_injection(self) -> None:
+        ws = self.tmp / "ws_agent"
+        ws.mkdir()
+        info = prepare_session_env(
+            store_home=self.store_home,
+            session_name="orca-test-claude-1",
+            agent_key="claude",
+            workspace=str(ws),
+            project="demo",
+            branch="b1",
+            team_id="t-1",
+            role="CORE",
+            task_id="T1",
+        )
+        self.assertEqual(info["env"]["TMPDIR"], str(ws / ".tmp"))
+        self.assertEqual(info["env"]["CLAUDE_CONFIG_DIR"], info["iso_dir"])
+        mcp_path = Path(info["mcp_config"])
+        self.assertTrue(mcp_path.is_file())
+        self.assertIn('"orca"', mcp_path.read_text(encoding="utf-8"))
+        cleanup_session_env(self.store_home, "orca-test-claude-1")
+        self.assertFalse(Path(info["iso_dir"]).exists())
+
+    def test_shared_memory_and_digest_budget(self) -> None:
+        mem = SharedMemory(self.store_home)
+        m1 = mem.save("Always use Apache Arrow IPC for hot writes", kind="rule", project="demo", pinned=True)
+        m2 = mem.save("Always use Apache Arrow IPC for hot writes", kind="rule", project="demo")
+        self.assertEqual(m1["id"], m2["id"])  # deduplicated
+        mem.save("Run unittest before publishing", kind="procedure", project="demo")
+        found = mem.search("Arrow", project="demo")
+        self.assertEqual(len(found), 1)
+        digest = mem.build_digest(project="demo", budget_chars=500)
+        self.assertIn("[PIN]", digest)
+        self.assertIn("Apache Arrow IPC", digest)
+        fres = mem.forget(m1["id"])
+        self.assertTrue(fres["ok"])
+
+    def test_dag_board_waves_and_seen_cursor_gate(self) -> None:
+        board = ArrowTaskBoard(self.store_home)
+        team = board.create_team_plan(
+            team_id="t-dag",
+            goal="Build auth and verify",
+            project="demo",
+            from_branch="main",
+            tasks=[
+                {"task_id": "T1", "agent": "claude", "role": "CORE", "subtask": "impl auth", "depends_on": [], "branch": "t-dag-claude"},
+                {"task_id": "T2", "agent": "codex", "role": "QA-TESTS", "subtask": "test auth", "depends_on": ["T1"], "branch": "t-dag-codex"},
+            ],
+            mode="plan_only",
+        )
+        self.assertEqual(team["tasks"][0]["wave"], 1)
+        self.assertEqual(team["tasks"][0]["status"], "ready")
+        self.assertEqual(team["tasks"][1]["wave"], 2)
+        self.assertEqual(team["tasks"][1]["status"], "pending")
+
+        c1 = board.claim_task("t-dag", "T1", actor="claude", seen_cursor=team["cursor"])
+        self.assertTrue(c1["ok"])
+        # Stale cursor attempt -> HELD by Cumora freshness gate
+        stale = board.claim_task("t-dag", "T2", actor="codex", seen_cursor=team["cursor"])
+        self.assertFalse(stale["ok"])
+        self.assertTrue(stale.get("held"))
+        self.assertEqual(stale["reason"], "stale_cursor")
+
+        # Complete T1 -> automatically unlocks T2 (Wave 2 becomes ready!)
+        done = board.complete_task("t-dag", "T1", actor="claude", summary="auth ready", commit_id="deadbeef1234")
+        self.assertTrue(done["ok"])
+        self.assertEqual(len(done["newly_ready"]), 1)
+        self.assertEqual(done["newly_ready"][0]["task_id"], "T2")
+
+    def test_tuidrive_screen_and_dialog_classifier(self) -> None:
+        trust = analyze_screen("claude", ["Do you trust the files in this folder?", "1. Yes, proceed"], True)
+        self.assertEqual(trust.dialog_kind, "safe_trust")
+        perm = analyze_screen("claude", ["Run shell command rm -rf /tmp/x?", "Allow once [y/N]"], True)
+        self.assertEqual(perm.state, "needs_you")
+        self.assertEqual(perm.dialog_kind, "permission")
+        agy_idle = analyze_screen("agy", ["> ", "? for shortcuts"], True)
+        self.assertEqual(agy_idle.state, "idle")
+        agy_work = analyze_screen("agy", ["Working...", "esc to cancel   auto · Gemini 4 Neon"], True)
+        self.assertEqual(agy_work.state, "working")
+
+    def test_cross_agent_carry_conversion(self) -> None:
+        # Create a mock Claude Code JSONL and convert it to native Codex rollout JSONL
+        claude_cfg = self.tmp / "claude_cfg"
+        codex_cfg = self.tmp / "codex_cfg"
+        claude_file = self.tmp / "src_claude.jsonl"
+        claude_file.write_text(
+            '{"type":"user","timestamp":"2026-12-09T10:00:00Z","message":{"role":"user","content":"Fix login bug"}}\n'
+            '{"type":"assistant","timestamp":"2026-12-09T10:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"Checking auth.py"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"pytest -q"}}]}}\n'
+            '{"type":"user","timestamp":"2026-12-09T10:00:04Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"1 passed"}]}}\n',
+            encoding="utf-8",
+        )
+        items = read_claude_jsonl(claude_file)
+        self.assertEqual(len(items), 4)
+        conv = convert_session("claude", "codex", str(self.src_dir), source_file=claude_file, target_config_dir=codex_cfg)
+        self.assertTrue(conv["ok"])
+        self.assertEqual(conv["format"], "codex-native")
+        codex_items = read_codex_jsonl(Path(conv["path"]))
+        self.assertEqual(len(codex_items), 4)
+        self.assertEqual(codex_items[0].text, "Fix login bug")
+        self.assertEqual(codex_items[2].shell, "pytest -q")
+
+    def test_mcp_fast_tools(self) -> None:
+        self.assertGreaterEqual(len(TOOLS_SPEC), 14)
+        sr = _fast_batch_search(["Demo", "print"], cwd=str(self.src_dir))
+        self.assertTrue(sr["ok"])
+        self.assertTrue(any("README.md" in h for h in sr["results"]["Demo"]))
+        cr = _fast_run_checks(["echo ok", "false"], cwd=str(self.src_dir), timeout_s=5)
+        self.assertFalse(cr["ok"])
+        self.assertTrue(cr["checks"][0]["ok"])
+        self.assertFalse(cr["checks"][1]["ok"])
 
 
 if __name__ == "__main__":

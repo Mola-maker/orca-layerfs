@@ -73,22 +73,29 @@ def build_fast_plan(
     top_dirs = sorted({p.split("/")[0] for p in (project_files or []) if "/" in p})[:8]
     repo_hint = f" (repo dirs: {', '.join(top_dirs)})" if top_dirs else ""
 
-    plan: list[dict[str, str]] = []
+    plan: list[dict[str, Any]] = []
     if len(clauses) >= len(clean_agents):
-        # Assign distinct user clauses round-robin to each agent
+        # Assign distinct user clauses round-robin to each agent (all Wave 1 parallel)
         for idx, ag in enumerate(clean_agents):
             my_clauses = [clauses[j] for j in range(idx, len(clauses), len(clean_agents))]
             joined = "; ".join(my_clauses)
             role = f"TASK-{idx + 1}"
             plan.append({
+                "task_id": f"T{idx + 1}",
                 "agent": ag,
                 "role": role,
+                "title": my_clauses[0][:56],
+                "depends_on": [],
+                "files_scope": [],
                 "subtask": f"Own and complete this part of the goal{repo_hint}: {joined}. Full goal context: {goal}",
             })
         return plan
 
-    # Assign complementary non-overlapping engineering roles
+    # Assign complementary non-overlapping engineering roles with DAG dependencies:
+    # Wave 1: CORE + UI-INTEGRATION + PERF-OPT run in parallel
+    # Wave 2: QA-TESTS / REVIEW-DOCS depend on T1 (CORE) so they verify real committed code
     used_roles: set[int] = set()
+    core_tid = ""
     for idx, ag in enumerate(clean_agents):
         pref = AGENT_AFFINITY.get(ag, idx % len(ROLE_TEMPLATES))
         role_idx = pref if pref not in used_roles else next(
@@ -97,11 +104,28 @@ def build_fast_plan(
         )
         used_roles.add(role_idx)
         role_name, tmpl = ROLE_TEMPLATES[role_idx]
+        tid = f"T{idx + 1}"
+        if role_name == "CORE" and not core_tid:
+            core_tid = tid
         clause = clauses[idx] if idx < len(clauses) else goal
         subtask = tmpl.format(clause=clause) + repo_hint
         if len(clauses) > 0 and clause != goal:
             subtask += f" (Overall goal: {goal})"
-        plan.append({"agent": ag, "role": role_name, "subtask": subtask})
+        plan.append({
+            "task_id": tid,
+            "agent": ag,
+            "role": role_name,
+            "title": f"[{role_name}] {clause[:46]}",
+            "depends_on": [],
+            "files_scope": [],
+            "subtask": subtask,
+        })
+
+    # Wire Wave 2 dependency when there are >= 3 agents and a CORE task exists
+    if core_tid and len(plan) >= 3:
+        for item in plan:
+            if item["role"] in ("QA-TESTS", "REVIEW-DOCS") and item["task_id"] != core_tid:
+                item["depends_on"] = [core_tid]
 
     return plan
 
@@ -163,26 +187,39 @@ def build_llm_plan(
 def render_agent_brief(
     team_id: str,
     goal: str,
-    my_entry: dict[str, str],
-    roster: list[dict[str, str]],
+    my_entry: dict[str, Any],
+    roster: list[dict[str, Any]],
     project: str,
     branch: str,
     workspace: str,
+    memory_digest: str = "",
+    ws_snapshot: str = "",
+    board_cursor: int = 0,
 ) -> tuple[str, str]:
     """Build (brief_markdown_for_file, concise_initial_prompt_for_agent)."""
     mates = [
-        f"- @{r['agent']} ({r['role']}) on branch `{r['branch']}`: {r['subtask'][:100]}"
+        f"- {r.get('task_id', '')} @{r['agent']} ({r['role']}, wave {r.get('wave', 1)}) on branch `{r['branch']}`: {r['subtask'][:96]}"
         for r in roster
-        if r["agent"] != my_entry["agent"]
+        if r.get("task_id") != my_entry.get("task_id")
     ]
     mates_block = "\n".join(mates) if mates else "- (solo)"
+    tid = my_entry.get("task_id", "T1")
+    deps = ", ".join(my_entry.get("depends_on") or []) or "none"
 
-    brief_md = f"""# Orca Squad Brief — Team `{team_id}`
+    extra_sections = []
+    if ws_snapshot:
+        extra_sections.append(f"## Workspace Snapshot\n{ws_snapshot}")
+    if memory_digest:
+        extra_sections.append(memory_digest)
+    extras = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
+
+    brief_md = f"""# Orca Squad Brief — Team `{team_id}` / Task `{tid}`
 
 - **Your Agent**: `{my_entry['agent']}`
-- **Your Role**: `{my_entry['role']}`
+- **Your Role**: `{my_entry['role']}` (Wave {my_entry.get('wave', 1)}, depends on: `{deps}`)
 - **LayerFS Project / Branch**: `{project or '(raw)'}` / `{branch or '-'}`
 - **Isolated Workspace**: `{workspace}`
+- **Board Seen Cursor**: `{board_cursor}`
 
 ## Overall Goal
 {goal}
@@ -191,27 +228,25 @@ def render_agent_brief(
 {my_entry['subtask']}
 
 ## Squad Teammates
-{mates_block}
+{mates_block}{extras}
 
-## Inter-Agent Collaboration Commands (Apache Arrow Message Bus)
-- Check incoming messages from teammates or user:
-  `orca-hub inbox`
-- Broadcast status/API contract to the whole team:
-  `orca-hub say "your message"`
-- Direct-message a specific teammate (wakes them up if idle):
-  `orca-hub dm <agent> "your question or note"`
-- Checkpoint your LayerFS branch & hand off your commit to a teammate:
-  `orca-hub handoff <agent> "summary of changes ready for you"`
-- Save a LayerFS-Arrow checkpoint anytime:
-  `orca-hub checkpoint-session "$ORCA_SESSION" -m "progress note"`
+## Native MCP Tools (`orca` server) & CLI Collaboration
+Your isolated session already has the unified `orca` MCP server configured (`layerfs_*`, `orca_board_*`, `orca_bus_*`, `memory_*`, `fast_*`). You can also run CLI commands directly:
+- Check incoming messages: `orca-hub inbox`
+- Broadcast update: `orca-hub say "your message"`
+- Direct-message teammate: `orca-hub dm <agent> "question"`
+- Hand off commit to teammate: `orca-hub handoff <agent> "summary"`
+- Complete your DAG task (auto-checkpoints LayerFS & unlocks downstream waves!):
+  `orca-hub complete {team_id} {tid} --summary "what you completed" --seen-cursor {board_cursor}`
 """
 
-    teammate_names = ", ".join(f"@{r['agent']}({r['role']})" for r in roster if r["agent"] != my_entry["agent"])
+    teammate_names = ", ".join(f"@{r['agent']}({r['role']})" for r in roster if r.get("task_id") != tid)
     prompt = (
-        f"[Orca Team {team_id} | Role: {my_entry['role']} | Branch: {project}/{branch}] "
+        f"[Orca Team {team_id} | Task {tid} | Role: {my_entry['role']} | Branch: {project}/{branch} | Cursor: {board_cursor}] "
         f"Your task: {my_entry['subtask']} "
-        f"Teammates working in parallel: {teammate_names or 'none'}. "
-        f"Full brief is in .orca-brief.md. Coordinate via `orca-hub say`, `orca-hub dm <agent>`, "
-        f"`orca-hub handoff <agent>`, and check `orca-hub inbox` before finishing."
+        f"Teammates: {teammate_names or 'none'}. "
+        f"Full brief + workspace snapshot + shared memory are in .orca-brief.md. "
+        f"Use `orca` MCP tools (or `orca-hub say/dm/handoff/inbox`) to coordinate, and finish with "
+        f"`orca-hub complete {team_id} {tid} --summary '...'` to checkpoint LayerFS and unlock downstream waves."
     )
     return brief_md, prompt

@@ -1,0 +1,257 @@
+"""Magpie-inspired hybrid layered environment isolation (`agentenv`).
+
+Each concurrent agent session receives:
+1. Isolated LayerFS-Arrow code workspace with TMPDIR and XDG_CACHE_HOME pinned
+   to `<workspace>/.tmp` and `<workspace>/.cache`.
+2. Isolated per-session config home (`~/.local/share/orca-layerfs/agent-envs/<session>/`)
+   mapping each agent's official config env vars (mirroring Magpie's
+   `internal/agentenv/agentenv.go`), while symlinking existing user auth/OAuth
+   credential files read-only so users never have to log in again.
+3. Automatic injection of the unified `orca-hub mcp` stdio server into each
+   isolated session's MCP config without mutating the user's real ~/.claude,
+   ~/.codex, or ~/.gemini configs.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from pathlib import Path
+from typing import Any
+
+# Mirror of Magpie's internal/agentenv/agentenv.go for all 9 Omalauncher agents
+AGENT_ENV_SPECS: dict[str, dict[str, Any]] = {
+    "claude": {
+        "env_var": "CLAUDE_CONFIG_DIR",
+        "real_dir": "~/.claude",
+        "cred_files": [".credentials.json", "credentials.json", "settings.json"],
+        "mcp_file": "settings.json",
+        "mcp_format": "claude",
+    },
+    "codex": {
+        "env_var": "CODEX_HOME",
+        "real_dir": "~/.codex",
+        "cred_files": ["auth.json", "credentials.json"],
+        "mcp_file": "config.toml",
+        "mcp_format": "codex_toml",
+    },
+    "kimi": {
+        "env_var": "KIMI_CODE_HOME",
+        "real_dir": "~/.kimi-code",
+        "cred_files": ["config.json", "credentials.json", "auth.json", "token.json"],
+        "mcp_file": "mcp.json",
+        "mcp_format": "standard_json",
+    },
+    "agy": {
+        "env_var": "GEMINI_CLI_HOME",
+        "real_dir": "~/.gemini",
+        "cred_files": ["antigravity-cli", "oauth_creds.json", "google_accounts.json"],
+        "mcp_file": "settings.json",
+        "mcp_format": "standard_json",
+    },
+    "opencode": {
+        "env_var": "OPENCODE_CONFIG_DIR",
+        "real_dir": "~/.config/opencode",
+        "cred_files": ["auth.json", "credentials.json", "opencode.json"],
+        "mcp_file": "opencode.json",
+        "mcp_format": "opencode_json",
+    },
+    "cursor-agent": {
+        "env_var": "CURSOR_CONFIG_DIR",
+        "real_dir": "~/.cursor",
+        "cred_files": ["auth.json", "cli-config.json", "credentials.json"],
+        "mcp_file": "mcp.json",
+        "mcp_format": "standard_json",
+    },
+    "pi": {
+        "env_var": "PI_CODING_AGENT_DIR",
+        "real_dir": "~/.pi",
+        "cred_files": ["auth.json", "models.json", "settings.json"],
+        "mcp_file": "mcp.json",
+        "mcp_format": "standard_json",
+    },
+    "mcode": {
+        "env_var": "MINIMAX_DATA_DIR",
+        "real_dir": "~/.minimax",
+        "cred_files": ["config.json", "auth.json", "credentials.json"],
+        "mcp_file": "mcp.json",
+        "mcp_format": "standard_json",
+    },
+    "grok": {
+        "env_var": "GROK_HOME",
+        "real_dir": "~/.grok",
+        "cred_files": ["config.toml", "auth.json", "credentials.json"],
+        "mcp_file": "mcp.json",
+        "mcp_format": "standard_json",
+    },
+}
+
+# All env vars cleared before injecting the target agent's isolated env so sibling
+# agents' inherited variables never bleed across sessions (Magpie #522).
+ALL_AGENT_ENV_VARS: tuple[str, ...] = tuple(spec["env_var"] for spec in AGENT_ENV_SPECS.values()) + (
+    "CLAUDE_CODE_TMPDIR",
+    "CODEX_SQLITE_HOME",
+    "PI_CODING_AGENT_SESSION_DIR",
+    "KIMI_SHARE_DIR",
+    "CURSOR_DATA_DIR",
+    "OPENCODE_DB",
+)
+
+
+def _orca_hub_bin() -> str:
+    return shutil.which("orca-hub") or "/usr/local/bin/orca-hub"
+
+
+def _symlink_if_exists(src: Path, dst: Path) -> bool:
+    if not src.exists() or dst.exists() or dst.is_symlink():
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(str(src), str(dst))
+        return True
+    except OSError:
+        return False
+
+
+def _inject_mcp_config(iso_dir: Path, spec: dict[str, Any], mcp_env: dict[str, str]) -> Path | None:
+    """Write or merge the `orca` stdio MCP server entry inside the isolated session config dir."""
+    mcp_file = iso_dir / spec["mcp_file"]
+    fmt = spec["mcp_format"]
+    hub_bin = _orca_hub_bin()
+
+    # If the target file was symlinked from user's real config, copy it before mutating
+    # so we NEVER modify the user's real config file!
+    if mcp_file.is_symlink():
+        real_target = mcp_file.resolve()
+        mcp_file.unlink()
+        if real_target.is_file():
+            shutil.copy2(real_target, mcp_file)
+
+    if fmt == "codex_toml":
+        existing = mcp_file.read_text(encoding="utf-8") if mcp_file.exists() else ""
+        if "[mcp_servers.orca]" not in existing:
+            env_lines = ", ".join(f'{k} = "{v}"' for k, v in mcp_env.items())
+            block = (
+                "\n# Injected by Orca x LayerFS-Arrow (session-isolated)\n"
+                "[mcp_servers.orca]\n"
+                f'command = "{hub_bin}"\n'
+                'args = ["mcp"]\n'
+                f"env = {{ {env_lines} }}\n"
+            )
+            mcp_file.write_text(existing + block, encoding="utf-8")
+        return mcp_file
+
+    data: dict[str, Any] = {}
+    if mcp_file.exists():
+        try:
+            parsed = json.loads(mcp_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            data = {}
+
+    if fmt == "opencode_json":
+        mcp_map = data.setdefault("mcp", {})
+        if isinstance(mcp_map, dict):
+            mcp_map["orca"] = {
+                "type": "local",
+                "command": [hub_bin, "mcp"],
+                "environment": mcp_env,
+                "enabled": True,
+            }
+    else:
+        servers = data.setdefault("mcpServers", {})
+        if isinstance(servers, dict):
+            servers["orca"] = {
+                "command": hub_bin,
+                "args": ["mcp"],
+                "env": mcp_env,
+            }
+
+    mcp_file.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return mcp_file
+
+
+def prepare_session_env(
+    store_home: Path,
+    session_name: str,
+    agent_key: str,
+    workspace: str,
+    project: str = "",
+    branch: str = "",
+    team_id: str = "",
+    role: str = "",
+    task_id: str = "",
+) -> dict[str, Any]:
+    """Create a hybrid-isolated agent environment directory and return env overrides + cleanup info."""
+    ws_path = Path(workspace)
+    tmp_dir = ws_path / ".tmp"
+    cache_dir = ws_path / ".cache"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    env_overrides: dict[str, str] = {
+        "ORCA_SESSION": session_name,
+        "ORCA_AGENT": agent_key,
+        "ORCA_TEAM": team_id,
+        "ORCA_ROLE": role,
+        "ORCA_TASK_ID": task_id,
+        "LAYERFS_PROJECT": project,
+        "LAYERFS_BRANCH": branch,
+        "LAYERFS_WORKSPACE": workspace,
+        "TMPDIR": str(tmp_dir),
+        "XDG_CACHE_HOME": str(cache_dir),
+    }
+
+    spec = AGENT_ENV_SPECS.get(agent_key)
+    iso_dir: Path | None = None
+    linked_creds: list[str] = []
+    mcp_path: Path | None = None
+
+    if spec:
+        iso_dir = store_home / "agent-envs" / session_name
+        iso_dir.mkdir(parents=True, exist_ok=True)
+        real_dir = Path(spec["real_dir"]).expanduser()
+
+        # Symlink user's real auth/credential files read-only into isolated dir
+        if real_dir.exists():
+            for fname in spec["cred_files"]:
+                if _symlink_if_exists(real_dir / fname, iso_dir / fname):
+                    linked_creds.append(fname)
+
+        # Keep agy's real ~/.gemini when agy needs its live OAuth dir, only isolate MCP for others
+        # or symlink antigravity-cli folder cleanly
+        mcp_env = {
+            "ORCA_SESSION": session_name,
+            "ORCA_AGENT": agent_key,
+            "ORCA_TEAM": team_id,
+            "ORCA_ROLE": role,
+            "ORCA_TASK_ID": task_id,
+            "LAYERFS_PROJECT": project,
+            "LAYERFS_BRANCH": branch,
+            "LAYERFS_WORKSPACE": workspace,
+            "ORCA_LAYERFS_HOME": str(store_home),
+        }
+        mcp_path = _inject_mcp_config(iso_dir, spec, mcp_env)
+
+        # For agy, its own binary reads ~/.gemini/antigravity-cli directly; setting GEMINI_CLI_HOME
+        # safely isolates Gemini CLI state while antigravity-cli symlink preserves OAuth tokens.
+        env_overrides[spec["env_var"]] = str(iso_dir)
+        if agent_key == "claude":
+            env_overrides["CLAUDE_CODE_TMPDIR"] = str(tmp_dir)
+
+    return {
+        "env": env_overrides,
+        "unset": [v for v in ALL_AGENT_ENV_VARS if v not in env_overrides],
+        "iso_dir": str(iso_dir) if iso_dir else "",
+        "linked_creds": linked_creds,
+        "mcp_config": str(mcp_path) if mcp_path else "",
+    }
+
+
+def cleanup_session_env(store_home: Path, session_name: str) -> None:
+    iso_dir = store_home / "agent-envs" / session_name
+    if iso_dir.exists():
+        # Removing symlinks inside iso_dir never touches the real credential files
+        shutil.rmtree(iso_dir, ignore_errors=True)

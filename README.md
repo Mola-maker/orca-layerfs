@@ -2,21 +2,29 @@
 
 High-performance multi-agent orchestrator, Apache Arrow-backed layered filesystem, and pixel-art Omalauncher HUD widget built specifically for **Arch Linux ARM under Android proot** (zero FUSE, zero Docker, zero systemd required).
 
-## Architecture
+## Architecture (v0.3 — Magpie Runtime Primitives + Cumora DAG Coordination)
 
 ```text
 Omalauncher Pixel Widget (72-orca.owl)
   ├── Animated Brand Pixel Mascots (Claude, Codex, Kimi, Antigravity, OpenCode, Cursor, Pi, MiniMax, Grok)
-  ├── Single Unified Launcher  ──► `orca-hub fanout` (parallel ThreadPoolExecutor fork + materialize + tmux)
-  └── Live Session HUD (<90ms) ──► Single-fork `tmux list-panes -a` + zero-fork `/proc` tree reader
+  ├── Tiered Permission Approval   ──► Safe workspace trust auto-accepted; dangerous tools surface ASK! [ALLOW]/[DENY]
+  ├── Unified DAG Dispatcher       ──► `orca-hub dispatch` (fast <1ms default / LLM planner, Wave 1 -> Wave 2 auto-advance)
+  ├── Cross-Agent Carry            ──► `orca-hub carry <session> --to <agent>` (Magpie carry_convert native JSONL)
+  └── Live Session HUD (<90ms)     ──► Single-fork `tmux list-panes -a` + zero-fork `/proc` + Magpie tuidrive screen FSM
+                                         │
+                                         ▼
+              Magpie-Style Hybrid AgentEnv + Unified `orca-hub mcp`
+  ├── Per-session isolated config homes (CLAUDE_CONFIG_DIR, CODEX_HOME, KIMI_CODE_HOME, ...) + read-only credential symlinks
+  ├── Auto-injected stdio MCP server (`orca-hub mcp`): LayerFS, DAG Board (seen-cursor gate), Arrow Bus, Shared Memory, Fast Tools
+  └── Cross-Agent Shared Memory (`memory/<id>.md` YAML frontmatter + budget-fitted digest injected into `.orca-brief.md`)
                                          │
                                          ▼
                         LayerFS-Arrow Storage Engine
   ├── Manifests  : Apache Arrow IPC (Feather V2 + ZSTD), zero-copy `pa.memory_map()` reads
   ├── Blobs      : Append-only ZSTD packfiles (`packs/pack-XXXX.zst`, 1 sequential write/commit)
-  ├── Blob Index : Apache Arrow IPC (`index/blobs.arrow`)
   ├── Commits    : Apache Parquet ZSTD columnar ledger (`commits/commits.parquet`)
-  └── Telemetry  : LSM hot Arrow IPC stream (`hot.arrowlog`) ──► ZSTD Parquet compaction (`sessions.parquet`)
+  ├── Task Board : Cumora-style DAG + monotonic `seen_cursor` freshness gate (`board/hot.arrowlog` -> `events.parquet`)
+  └── Bus & Tele : LSM hot Arrow IPC stream (`hot.arrowlog`) ──► ZSTD Parquet compaction
 ```
 
 ## Measured Performance (Android 15 · Arch Linux ARM64 proot · PyArrow 26.0.1)
