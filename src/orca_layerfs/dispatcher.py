@@ -138,10 +138,16 @@ def extract_subtasks(goal: str, n: int) -> list[str]:
     if len(numbered) >= 2:
         return numbered
 
-    # 2. Chinese / English multi-clause separators
+    # 2. Explicit semicolon separators take precedence (never split "and" inside a semicolon clause)
+    if ";" in text or "；" in text:
+        semi = [s.strip() for s in re.split(r"[;；]+", text) if len(s.strip()) >= 4]
+        if len(semi) >= 2:
+            return semi
+
+    # 3. Chinese / English multi-clause separators
     clauses = [
         s.strip()
-        for s in re.split(r"(?:[;；]+|(?:\s+and\s+)|(?:以及|并且|，同时|同时|再加上|还有|、))", text)
+        for s in re.split(r"(?:(?:\s+and\s+)|(?:以及|并且|，同时|同时|再加上|还有|、))", text)
         if len(s.strip()) >= 4
     ]
     if len(clauses) >= 2:

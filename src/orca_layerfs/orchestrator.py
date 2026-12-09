@@ -16,6 +16,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -164,9 +165,11 @@ class OrcaOrchestrator:
         self.teams_meta_path = self.home / "teams.json"
         self.summary_cache_path = self.home / "summary_cache.json"
         self.bus_recent_path = self.home / "bus/recent.json"
+        self.bus_recent_jsonl_path = self.home / "bus/recent.jsonl"
         self.board_state_path = self.home / "board/state.json"
         self.hud_cache_path = Path.home() / ".cache/orca-layerfs/hud.json"
         self.hud_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        self._meta_lock = threading.RLock()
 
     @property
     def bus(self) -> ArrowMessageBus:
@@ -299,7 +302,7 @@ class OrcaOrchestrator:
             smeta = meta.get(sname, {})
             cmds, rss_kb = _subtree_info(pid, children, proc_info) if pid > 0 else ([], 0)
             detected_agent = _detect_agent_from_cmds(cmds, fallback=smeta.get("agent", "shell"))
-            tail = self._capture_tail(pane_id, lines=6)
+            tail = self._capture_tail(pane_id, lines=12)
             tail_joined = "\n".join(tail[-4:])
             last_line = tail[-1][:96] if tail else (pane_title or cur_cmd)
 
@@ -355,7 +358,7 @@ class OrcaOrchestrator:
                 "created_ts": created_ts,
                 "dirty": dirty,
                 "last_line": last_line,
-                "preview": tail[-4:],
+                "preview": tail[-10:],
                 "workspace": smeta.get("workspace", cur_path),
                 "managed": sname in meta,
             }
@@ -390,6 +393,7 @@ class OrcaOrchestrator:
         session_name: str,
         env_info: dict[str, Any],
         resume_cmd: str = "",
+        lean: bool = False,
     ) -> str:
         spec = AGENT_BY_KEY.get(agent_key)
         unset_vars = env_info.get("unset") or []
@@ -412,10 +416,17 @@ class OrcaOrchestrator:
             return prefix + "exec bash"
 
         binary = shutil.which(spec["bin"]) or spec["bin"]
+        extra_flags = ""
+        if agent_key == "pi":
+            # --no-mcp in lean swarm mode saves 2 OS processes per agent (Android 15 phantom process limit = 32)
+            extra_flags = " --approve --no-mcp" if lean else " --approve"
         if task and spec["prompt_mode"] == "arg":
-            cmd = f"{shlex.quote(binary)} {shlex.quote(task)}"
+            cmd = f"{shlex.quote(binary)}{extra_flags} {shlex.quote(task)}"
         else:
-            cmd = shlex.quote(binary)
+            cmd = f"{shlex.quote(binary)}{extra_flags}"
+        # Use `exec` in lean swarm mode so bash isn't kept alive as a parent process
+        if lean:
+            return prefix + f"exec {cmd}"
         return prefix + f"{cmd}; echo '[orca] exited ($?)'; exec bash"
 
     def spawn(
@@ -433,6 +444,7 @@ class OrcaOrchestrator:
         brief_md: str = "",
         resume_cmd: str = "",
         session_override: str = "",
+        lean: bool = False,
     ) -> dict[str, Any]:
         """Launch a single agent in a hybrid-isolated agentenv + LayerFS branch + tmux session."""
         from .agentenv import prepare_session_env
@@ -482,7 +494,7 @@ class OrcaOrchestrator:
         )
 
         launch_cmd = self._build_launch_cmd(
-            agent, workspace, task, session_name, env_info=env_info, resume_cmd=resume_cmd
+            agent, workspace, task, session_name, env_info=env_info, resume_cmd=resume_cmd, lean=lean
         )
         res = subprocess.run(
             ["tmux", "new-session", "-d", "-s", session_name, "-c", workspace, "bash", "-lc", launch_cmd],
@@ -508,21 +520,22 @@ class OrcaOrchestrator:
                 stderr=subprocess.DEVNULL,
             )
 
-        meta = self._read_meta()
-        meta[session_name] = {
-            "agent": agent,
-            "project": project,
-            "branch": branch,
-            "workspace": workspace,
-            "team_id": team_id,
-            "task_id": task_id,
-            "role": role,
-            "task": task,
-            "iso_dir": env_info.get("iso_dir", ""),
-            "mcp_config": env_info.get("mcp_config", ""),
-            "created_at_ms": _now_ms(),
-        }
-        self._write_meta(meta)
+        with self._meta_lock:
+            meta = self._read_meta()
+            meta[session_name] = {
+                "agent": agent,
+                "project": project,
+                "branch": branch,
+                "workspace": workspace,
+                "team_id": team_id,
+                "task_id": task_id,
+                "role": role,
+                "task": task,
+                "iso_dir": env_info.get("iso_dir", ""),
+                "mcp_config": env_info.get("mcp_config", ""),
+                "created_at_ms": _now_ms(),
+            }
+            self._write_meta(meta)
 
         return {
             "ok": True,
@@ -558,8 +571,18 @@ class OrcaOrchestrator:
         if not ready:
             return [], []
 
+        # Android 15 proot phantom-process safeguard: cap simultaneous live agents (default 5, override via ORCA_MAX_CONCURRENT)
+        max_conc = int(os.environ.get("ORCA_MAX_CONCURRENT", "5"))
+        if max_conc > 0:
+            active_now = sum(1 for t in roster if t.get("status") == "running")
+            slots = max(0, max_conc - active_now)
+            ready = ready[:slots]
+            if not ready:
+                return [], []
+
         by_id = {t["task_id"]: t for t in roster}
 
+        use_lean = len(ready) >= 5
         def _launch_one(entry: dict[str, Any]) -> dict[str, Any]:
             # If this is Wave 2+ and an upstream task produced a branch/commit, fork from it!
             parent_branch = from_branch
@@ -596,13 +619,14 @@ class OrcaOrchestrator:
                 role=entry["role"],
                 task_id=entry["task_id"],
                 brief_md=brief_md,
+                lean=use_lean,
             )
             self.board.mark_running(team_id, entry["task_id"], res["session"], actor=entry["agent"])
             return res
 
         results: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(ready))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(ready))) as pool:
             futs = {pool.submit(_launch_one, r): r for r in ready}
             for fut in concurrent.futures.as_completed(futs):
                 r = futs[fut]
@@ -626,7 +650,16 @@ class OrcaOrchestrator:
         from .dispatcher import build_fast_plan, build_llm_plan, parse_goal_directives
 
         t0 = time.perf_counter()
-        clean_agents = [a.strip().lower() for a in agents if a.strip()]
+        clean_agents: list[str] = []
+        for raw_a in agents:
+            tok = raw_a.strip().lower()
+            if not tok:
+                continue
+            m = re.fullmatch(r"([a-z0-9_-]+)[*x:](\d+)", tok)
+            if m:
+                clean_agents.extend([m.group(1)] * max(1, min(20, int(m.group(2)))))
+            else:
+                clean_agents.append(tok)
         if not clean_agents:
             raise ValueError("at least one agent must be specified")
         if not goal.strip():
@@ -652,12 +685,22 @@ class OrcaOrchestrator:
             plan = build_fast_plan(goal, clean_agents, project_files)
 
         team_id = f"t-{uuid.uuid4().hex[:4]}"
+        agent_counts: dict[str, int] = {}
+        for item in plan:
+            ag = item["agent"]
+            agent_counts[ag] = agent_counts.get(ag, 0) + 1
+        agent_seen: dict[str, int] = {}
         roster: list[dict[str, Any]] = []
         for idx, item in enumerate(plan):
             ag = item["agent"]
-            br = f"{team_id}-{ag}" if project else ""
-            if project and any(r["branch"] == br for r in roster):
-                br = f"{team_id}-{ag}-{idx + 1}"
+            agent_seen[ag] = agent_seen.get(ag, 0) + 1
+            if project:
+                if agent_counts.get(ag, 1) > 1:
+                    br = f"{team_id}-{ag}-{agent_seen[ag]:02d}"
+                else:
+                    br = f"{team_id}-{ag}"
+            else:
+                br = ""
             roster.append({
                 "task_id": item.get("task_id") or f"T{idx + 1}",
                 "agent": ag,
@@ -959,14 +1002,23 @@ class OrcaOrchestrator:
     ) -> dict[str, Any]:
         """Launch multiple different agents IN PARALLEL, each in its own forked LayerFS branch."""
         t0 = time.perf_counter()
-        clean_agents = [a.strip().lower() for a in agents if a.strip()]
+        clean_agents: list[str] = []
+        for raw_a in agents:
+            tok = raw_a.strip().lower()
+            if not tok:
+                continue
+            m = re.fullmatch(r"([a-z0-9_-]+)[*x:](\d+)", tok)
+            if m:
+                clean_agents.extend([m.group(1)] * max(1, min(20, int(m.group(2)))))
+            else:
+                clean_agents.append(tok)
         if not clean_agents:
             raise ValueError("at least one agent must be specified")
 
         # Parallel fork + materialize + tmux spawn
         results: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(clean_agents))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(clean_agents))) as pool:
             futs = {
                 pool.submit(
                     self.spawn,
@@ -994,6 +1046,34 @@ class OrcaOrchestrator:
             "count": len(results),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+
+    def _fast_dirty_count(self, workspace: str, since_ms: int) -> int:
+        """Sub-ms zero-import mtime check for uncommitted edits inside a worktree."""
+        if not workspace or since_ms <= 0:
+            return 0
+        root = Path(workspace)
+        if not root.is_dir():
+            return 0
+        cutoff_ns = (since_ms + 1500) * 1_000_000
+        skip = {".git", ".tmp", ".cache", "__pycache__", "node_modules", ".venv"}
+        dirty = 0
+        stack = [root]
+        while stack and dirty < 50:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for e in it:
+                        if e.name in skip or e.name == ".orca-brief.md":
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(Path(e.path))
+                        elif e.is_file(follow_symlinks=False):
+                            st = e.stat(follow_symlinks=False)
+                            if st.st_mtime_ns > cutoff_ns:
+                                dirty += 1
+            except OSError:
+                continue
+        return dirty
 
     def _infer_agent_from_branch(self, branch: str) -> str:
         low = branch.lower()
@@ -1051,7 +1131,7 @@ class OrcaOrchestrator:
         # Active live branches first, then newest created_at_ms
         others.sort(key=lambda b: (b["name"] not in live_by_branch, -(b.get("created_at_ms") or 0)))
 
-        ordered = ([main_b] if main_b else []) + others[:7]
+        ordered = ([main_b] if main_b else []) + others[:12]
         lanes: list[dict[str, Any]] = []
         max_nodes = 1
 
@@ -1061,13 +1141,26 @@ class OrcaOrchestrator:
             mrec = meta_by_branch.get(bname, {})
             ag = (live["agent"] if live else mrec.get("agent")) or self._infer_agent_from_branch(bname)
             b_commits = commits_by_branch.get(bname, [])[-5:]
-            # Ensure base/head anchor appears even right after O(1) fork (before first commit on branch)
+            # Prepend fork base commit so trajectory rail visibly grows: base -> commit1 -> commit2...
+            base_id = b.get("base") or ""
+            if bname != "main" and base_id and (not b_commits or b_commits[0]["id"] != base_id):
+                base_anchor = commits_by_id.get(base_id)
+                b_commits = [{
+                    "id": base_id,
+                    "parent": base_anchor["parent"] if base_anchor else "",
+                    "msg": f"fork @{base_id[:7]}",
+                    "time": base_anchor["time"] if base_anchor else "",
+                    "added": 0,
+                    "modified": 0,
+                    "deleted": 0,
+                }] + b_commits[-4:]
+            # Ensure head anchor appears even if base was missing
             if not b_commits and b.get("head"):
                 anchor = commits_by_id.get(b["head"])
                 b_commits = [{
                     "id": b["head"],
                     "parent": anchor["parent"] if anchor else "",
-                    "msg": anchor["msg"] if anchor else f"forked from {b.get('base', '')[:7]}",
+                    "msg": anchor["msg"] if anchor else f"forked from {base_id[:7]}",
                     "time": anchor["time"] if anchor else "",
                     "added": 0,
                     "modified": 0,
@@ -1078,6 +1171,13 @@ class OrcaOrchestrator:
             if node_count > max_nodes:
                 max_nodes = node_count
 
+            ws_path = b.get("workspace", "")
+            since_ms = int(b.get("created_at_ms") or 0)
+            if b_commits:
+                since_ms = max(since_ms, int(b_commits[-1].get("ts_ms") or 0))
+            dirty_cnt = live.get("dirty", 0) if (live and live.get("dirty")) else (
+                self._fast_dirty_count(ws_path, since_ms) if live else 0
+            )
             lanes.append({
                 "idx": idx,
                 "branch": bname,
@@ -1090,8 +1190,11 @@ class OrcaOrchestrator:
                 "state": live["state"] if live else ("main" if bname == "main" else "stopped"),
                 "head": b.get("head", ""),
                 "base": b.get("base", ""),
-                "workspace": b.get("workspace", ""),
+                "workspace": ws_path,
                 "last_line": live.get("last_line", "") if live else (b_commits[-1]["msg"] if b_commits else "idle worktree"),
+                "pane_lines": live.get("preview", []) if live else [],
+                "rss_mb": live.get("rss_mb", 0.0) if live else 0.0,
+                "dirty": dirty_cnt,
                 "uptime": live.get("uptime", "") if live else "",
                 "commits": b_commits,
                 "commit_count": len(b_commits),
@@ -1167,9 +1270,11 @@ class OrcaOrchestrator:
         subprocess.run(["tmux", "kill-session", "-t", session], capture_output=True)
         from .agentenv import cleanup_session_env
         cleanup_session_env(self.home, session)
-        if session in meta:
-            del meta[session]
-            self._write_meta(meta)
+        with self._meta_lock:
+            meta = self._read_meta()
+            if session in meta:
+                del meta[session]
+                self._write_meta(meta)
         return {"ok": True, "session": session, "checkpoint": cp}
 
     def checkpoint_session(self, session: str, message: str = "") -> dict[str, Any]:
@@ -1216,9 +1321,23 @@ class OrcaOrchestrator:
 
         lfs = self._fast_layerfs_summary()
         tele_hot = (self.home / "telemetry/hot.arrowlog").stat().st_size if (self.home / "telemetry/hot.arrowlog").exists() else 0
+        wal_dir = self.home / "telemetry/wal"
+        if wal_dir.is_dir():
+            for wp in wal_dir.glob("*.arrowlog"):
+                try:
+                    tele_hot += wp.stat().st_size
+                except OSError:
+                    pass
         tele_pq = (self.home / "telemetry/sessions.parquet").stat().st_size if (self.home / "telemetry/sessions.parquet").exists() else 0
         bus_recent: list[dict[str, Any]] = []
-        if self.bus_recent_path.exists():
+        if self.bus_recent_jsonl_path.exists():
+            try:
+                raw_lines = self.bus_recent_jsonl_path.read_bytes().splitlines()[-40:]
+                parsed = [json.loads(ln) for ln in raw_lines if ln.strip()]
+                bus_recent = list(reversed(parsed[-20:]))
+            except Exception:
+                bus_recent = []
+        if not bus_recent and self.bus_recent_path.exists():
             try:
                 raw_bus = json.loads(self.bus_recent_path.read_text(encoding="utf-8"))
                 if isinstance(raw_bus, list):
@@ -1261,3 +1380,36 @@ class OrcaOrchestrator:
         except OSError:
             pass
         return payload
+
+    def sql(self, query: str, limit: int = 100) -> dict[str, Any]:
+        """Run vectorized Apache DataFusion 55 SQL directly over LayerFS Arrow/Parquet tables."""
+        from .search_engine import DataFusionEngine
+
+        return DataFusionEngine(self.home).query(query, limit=limit)
+
+    def build_search_index(self, project: str = "") -> dict[str, Any]:
+        """Build mmap Arrow Feather trigram + 64-bit Bloom index over project workspace and Arrow Bus."""
+        from .search_engine import ArrowTrigramIndex
+
+        roots: list[tuple[str, Path]] = []
+        refs = self.store._read_refs()
+        projs = refs.get("projects", {})
+        if project and project in projs:
+            ws = Path(projs[project]["branches"]["main"]["workspace"])
+            roots.append((project, ws))
+        else:
+            for pname, pdata in projs.items():
+                mb = pdata.get("branches", {}).get("main")
+                if mb and mb.get("workspace"):
+                    roots.append((pname, Path(mb["workspace"])))
+        bus_msgs = self.bus.read_all(limit=5000)
+        return ArrowTrigramIndex(self.home / "index").build(roots=roots, bus_messages=bus_msgs)
+
+    def fast_search(self, query: str, kind: str = "", limit: int = 20) -> dict[str, Any]:
+        """Sub-5ms Arrow trigram + Bloom search across indexed code & Arrow Bus history."""
+        from .search_engine import ArrowTrigramIndex
+
+        idx = ArrowTrigramIndex(self.home / "index")
+        if not idx.postings_path.exists():
+            self.build_search_index()
+        return idx.search(query=query, kind=kind, limit=limit)

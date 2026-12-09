@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from orca_layerfs.agentenv import cleanup_session_env, prepare_session_env
-from orca_layerfs.arrow_store import ArrowLayerFS
+from orca_layerfs.arrow_store import ArrowLayerFS, _delta_decode, _delta_encode
 from orca_layerfs.board import ArrowTaskBoard
 from orca_layerfs.bus import ArrowMessageBus
 from orca_layerfs.carry import convert_session, read_claude_jsonl, read_codex_jsonl
@@ -24,6 +24,7 @@ from orca_layerfs.dispatcher import (
 )
 from orca_layerfs.mcp_server import TOOLS_SPEC, _fast_batch_search, _fast_run_checks
 from orca_layerfs.memory import SharedMemory
+from orca_layerfs.search_engine import HAS_DATAFUSION, ArrowTrigramIndex, DataFusionEngine
 from orca_layerfs.telemetry import ArrowTelemetry
 from orca_layerfs.tuidrive import analyze_screen
 
@@ -342,6 +343,60 @@ class TestArrowLayerFS(unittest.TestCase):
         self.assertIn("/boost", init_prompt)
         if skills:
             self.assertIn("SKILL.md", brief_md)
+
+    def test_delta_packfile_and_zstd_dict_roundtrip(self) -> None:
+        # Test raw 64-byte block delta codec roundtrip & ratio
+        base_txt = "\n".join(f"def func_{i}(x): return x * {i} + 42  # shared python line" for i in range(400)).encode()
+        edited_txt = base_txt.replace(b"def func_200(x): return x * 200 + 42", b"def func_200(x): return x * 999 + 7")
+        ops = _delta_encode(base_txt, edited_txt)
+        self.assertEqual(_delta_decode(base_txt, ops), edited_txt)
+        self.assertLess(len(ops), len(base_txt) * 0.1)
+
+        # End-to-end LayerFS delta checkpoint + fresh branch materialize roundtrip
+        big_file = self.src_dir / "src" / "big_module.py"
+        big_file.write_bytes(base_txt)
+        self.fs.init_project("demo", self.src_dir)
+        fk = self.fs.fork_branch("demo", "pi-delta")
+        ws = Path(fk["workspace"])
+        (ws / "src" / "big_module.py").write_bytes(edited_txt)
+        cp = self.fs.checkpoint("demo", "pi-delta", message="1-line delta edit", author="pi")
+        self.assertTrue(cp["ok"])
+        # Delta ZSTD frame should be drastically smaller than the ~20KB raw file
+        self.assertLess(cp["compressed_bytes"], 600)
+
+        # Fork & materialize from the delta commit into a brand-new clean workspace
+        fk2 = self.fs.fork_branch("demo", "pi-verify", from_branch="pi-delta")
+        self.assertEqual((Path(fk2["workspace"]) / "src" / "big_module.py").read_bytes(), edited_txt)
+
+    def test_sharded_bus_payload_dedup_and_datafusion_search(self) -> None:
+        self.fs.init_project("demo", self.src_dir)
+        bus = ArrowMessageBus(self.store_home)
+        shared_ctx = ("Shared architectural context for multi-agent Apache DataFusion 55 pipeline. " * 25).strip()
+        for i in range(6):
+            bus.post(sender=f"pi-{i}", recipient="all", body=shared_ctx, team_id="t-df")
+        # All 6 posts deduplicated to 1 ZSTD blob file
+        self.assertEqual(len(list(bus.blobs_dir.glob("*.zst"))), 1)
+        msgs = bus.read_all(team_id="t-df", limit=10)
+        self.assertEqual(len(msgs), 6)
+        self.assertEqual(msgs[0]["body"], shared_ctx)
+
+        # Trigram + 64-bit Bloom Arrow Feather index
+        idx = ArrowTrigramIndex(self.store_home / "index")
+        built = idx.build(roots=[("demo", self.src_dir)], bus_messages=msgs)
+        self.assertTrue(built["ok"])
+        res = idx.search("DataFusion 55", kind="bus")
+        self.assertTrue(res["ok"])
+        self.assertGreaterEqual(len(res["hits"]), 1)
+
+        # Apache DataFusion 55 SQL query over commits + bus
+        if HAS_DATAFUSION:
+            dfe = DataFusionEngine(self.store_home)
+            q_bus = dfe.query("SELECT sender, COUNT(*) AS cnt FROM bus WHERE team_id = 't-df' GROUP BY sender ORDER BY sender")
+            self.assertTrue(q_bus["ok"])
+            self.assertEqual(q_bus["count"], 6)
+            q_com = dfe.query("SELECT project, branch, file_count FROM commits WHERE project = 'demo'")
+            self.assertTrue(q_com["ok"])
+            self.assertGreaterEqual(q_com["count"], 1)
 
 
 if __name__ == "__main__":

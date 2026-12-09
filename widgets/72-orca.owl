@@ -27,6 +27,7 @@ widget "orca hub" {
   state picked = ["agy", "kimi", "mcode", "grok"] persist
   state selProject = "" persist
   state selBranch = ""
+  state treeTermMode = "tail"
   state appendDraft = ""
   state taskDraft = ""
   state busTo = "all"
@@ -1408,13 +1409,13 @@ widget "orca hub" {
                 } else {
                   Canvas {
                     fill: width
-                    height: max(124, len(graphLanes) * 34 + 22)
+                    height: max(124, len(graphLanes) * 30 + 24)
 
-                    let rowH = 34
+                    let rowH = 30
                     let baseY = 18
-                    let leftX = 18
-                    let forkX = 48
-                    let maxX = width - 16
+                    let leftX = 16
+                    let forkX = 44
+                    let maxX = width - 14
                     let trackW = max(maxX - forkX, 80)
 
                     // Subtle pixel grid
@@ -1430,6 +1431,7 @@ widget "orca hub" {
                       let ly = baseY + ln.idx * rowH
                       let isLive = ln.state == "working" || ln.state == "needs_you" || ln.state == "idle"
                       let isSel = activeLane != null && activeLane.branch == ln.branch
+                      let dirtyCnt = ln.dirty ?? 0
                       let col = ln.branch == "main" ? accent
                         : ln.agent == "claude" ? #d97757
                         : ln.agent == "codex" ? #10a37f
@@ -1444,30 +1446,42 @@ widget "orca hub" {
 
                       // Highlight selected lane band
                       if isSel {
-                        rect(2, ly - 13, width - 4, 28, fill: alpha(col, 0.14))
-                        rect(2, ly - 13, 3, 28, fill: col)
+                        rect(2, ly - 12, width - 4, 26, fill: alpha(col, 0.16))
+                        rect(2, ly - 12, 3, 26, fill: col)
                       }
 
                       // Fork elbow from main rail to agent worktree rail
-                      let startX = ln.idx == 0 ? leftX : forkX + min(ln.idx * 10, 40)
+                      let startX = ln.idx == 0 ? leftX : forkX + min(ln.idx * 8, 48)
                       if ln.idx > 0 {
-                        line(startX - 14, baseY, startX - 14, ly, stroke: alpha(col, 0.6), width: 2)
-                        line(startX - 14, ly, startX, ly, stroke: alpha(col, 0.75), width: 2)
-                        rect(startX - 17, baseY - 3, 6, 6, fill: col)
+                        line(startX - 12, baseY, startX - 12, ly, stroke: alpha(col, 0.55), width: 2)
+                        line(startX - 12, ly, startX, ly, stroke: alpha(col, 0.75), width: 2)
+                        rect(startX - 15, baseY - 3, 6, 6, fill: col)
                       }
 
                       // Commit trajectory nodes along rail
                       let cs = ln.commits ?? []
                       let n = max(len(cs), 1)
-                      let step = min(46, floor((maxX - startX - 36) / max(n, 1)))
+                      let step = min(44, floor((maxX - startX - 44) / max(n, 1)))
                       let endX = startX + n * step
 
                       line(startX, ly, endX, ly, stroke: alpha(col, isLive ? 0.95 : 0.55), width: isLive ? 3 : 2)
 
-                      // Traveling live pulse pixel on active working worktrees
+                      // Live dirty-mutation extension & pulsing worktree tip when files change
+                      let dirtyX = min(endX + 26, maxX - 6)
+                      if dirtyCnt > 0 {
+                        line(endX, ly, dirtyX, ly, stroke: bright_green, width: 2)
+                        let dp = floor(time * 6 + ln.idx) % 2
+                        rect(dirtyX - 4 - dp, ly - 4 - dp, 8 + dp * 2, 8 + dp * 2, fill: bright_green)
+                      }
+
+                      // Traveling live pulse pixels on active working worktrees
+                      let activeEnd = dirtyCnt > 0 ? dirtyX : endX
                       if ln.state == "working" {
-                        let px = startX + ((time * 55 + ln.idx * 23) % max(endX - startX, 12))
-                        rect(px - 3, ly - 3, 6, 6, fill: bright_green)
+                        let span = max(activeEnd - startX, 14)
+                        let px1 = startX + ((time * 64 + ln.idx * 19) % span)
+                        let px2 = startX + ((time * 64 + ln.idx * 19 + span / 2) % span)
+                        rect(px1 - 3, ly - 3, 6, 6, fill: bright_green)
+                        rect(px2 - 2, ly - 2, 4, 4, fill: accent)
                       }
 
                       // Draw each real commit node
@@ -1476,40 +1490,49 @@ widget "orca hub" {
                         let isHead = ci == len(cs) - 1
                         rect(cx - 4, ly - 4, 8, 8, fill: isHead ? col : alpha(col, 0.85))
                         if isHead && isLive {
-                          let pulse = floor(time * 4) % 2
+                          let pulse = floor(time * 4 + ln.idx) % 2
                           rect(cx - 6 - pulse, ly - 6 - pulse, 12 + pulse * 2, 12 + pulse * 2, stroke: ln.state == "needs_you" ? yellow : green, width: 1.5)
                         }
                       }
 
-                      // Branch + commit short label
-                      let tag = "${ln.branch} @${take(ln.head ?? "", 6)}" + (ln.state == "working" ? " [RUN]" : ln.state == "needs_you" ? " [ASK!]" : "")
-                      text(tag, startX + 2, ly - 10, size: 8, color: isSel ? foreground : muted)
+                      // Branch + commit + live dirty/state label
+                      let dirtyTag = dirtyCnt > 0 ? " +${dirtyCnt}F" : ""
+                      let stateTag = ln.state == "working" ? " [RUN${dirtyTag}]" : ln.state == "needs_you" ? " [ASK!]" : dirtyCnt > 0 ? " [${dirtyTag}]" : ""
+                      let tag = "${ln.branch} @${take(ln.head ?? "", 6)}${stateTag}"
+                      text(tag, startX + 2, ly - 9, size: 8, color: isSel ? foreground : isLive ? bright_foreground : muted)
                     }
                   }
 
-                  // 1-Tap Worktree Lane Switcher Grid
-                  Text { text: "TAP WORKTREE TO SWITCH / APPEND / REVERT:"; font: pixelBold; fontSize: 8; color: muted }
+                  // 1-Tap Worktree Lane Switcher Grid (with live terminal snippet per lane)
+                  Text { text: "TAP WORKTREE TO OPEN REAL TERMINAL / APPEND / REVERT:"; font: pixelBold; fontSize: 8; color: muted }
                   Grid {
                     columns: 2
                     gap: 6
                     for ln in graphLanes key ln.branch {
                       let isSel = activeLane != null && activeLane.branch == ln.branch
+                      let dCnt = ln.dirty ?? 0
                       Box {
                         padding: [6, 6]
                         background: isSel ? alpha(accent, 0.22) : alpha(background, 0.72)
                         border: isSel ? 2 : 1
-                        borderColor: isSel ? accent : (ln.state == "working" ? alpha(green, 0.6) : border)
+                        borderColor: isSel ? accent : (ln.state == "working" ? alpha(green, 0.65) : border)
                         radius: 0
                         onTap: selBranch = ln.branch
-                        Row {
-                          gap: 6
-                          align: center
-                          AgentMascot { agentKey: ln.agent; status: ln.state == "stopped" || ln.state == "main" ? "idle" : ln.state; boxSize: 24; phase: hash(ln.branch) * 6 }
-                          Column {
-                            weight: 1
-                            gap: 1
-                            Text { text: ln.branch; font: pixelBold; fontSize: 8; color: isSel ? foreground : bright_blue; maxLines: 1 }
-                            Text { text: "@${take(ln.head ?? "", 7)} · ${upper(ln.state)}"; font: pixel; fontSize: 7; color: ln.state == "working" ? green : ln.state == "needs_you" ? yellow : muted; maxLines: 1 }
+                        Column {
+                          gap: 3
+                          Row {
+                            gap: 6
+                            align: center
+                            AgentMascot { agentKey: ln.agent; status: ln.state == "stopped" || ln.state == "main" ? "idle" : ln.state; boxSize: 22; phase: hash(ln.branch) * 6 }
+                            Column {
+                              weight: 1
+                              gap: 1
+                              Text { text: ln.branch; font: pixelBold; fontSize: 8; color: isSel ? foreground : bright_blue; maxLines: 1 }
+                              Text { text: "@${take(ln.head ?? "", 6)} · ${upper(ln.state)}${dCnt > 0 ? " · +${dCnt}F" : ""}"; font: pixel; fontSize: 7; color: ln.state == "working" ? green : ln.state == "needs_you" ? yellow : muted; maxLines: 1 }
+                            }
+                          }
+                          if ln.last_line != null && ln.last_line != "" {
+                            Text { text: "> ${ln.last_line}"; font: mono; fontSize: 8; color: isSel ? foreground : muted; maxLines: 1 }
                           }
                         }
                       }
@@ -1538,7 +1561,97 @@ widget "orca hub" {
                       weight: 1
                       gap: 2
                       Text { text: "${upper(activeLane.label ?? activeLane.agent)} // ${activeLane.branch}"; font: pixelBold; fontSize: 11; color: foreground; maxLines: 1 }
-                      Text { text: "HEAD @${take(activeLane.head ?? "", 10)} · ${activeLane.commit_count ?? 0} commits · ${upper(activeLane.state)}"; font: mono; fontSize: 9; color: accent; maxLines: 1 }
+                      Text { text: "HEAD @${take(activeLane.head ?? "", 10)} · ${activeLane.commit_count ?? 0} commits · ${upper(activeLane.state)}${(activeLane.dirty ?? 0) > 0 ? " · +${activeLane.dirty}F" : ""}${(activeLane.rss_mb ?? 0) > 0 ? " · ${round(activeLane.rss_mb)}MB" : ""}"; font: mono; fontSize: 9; color: accent; maxLines: 1 }
+                    }
+                  }
+
+                  // Embedded Real Live Terminal Viewport for Selected Worktree
+                  Box {
+                    fill: width
+                    background: #080b12
+                    border: 1
+                    borderColor: activeLane.session_id != null && activeLane.session_id != "" ? alpha(green, 0.7) : border
+                    radius: 0
+                    Column {
+                      gap: 0
+                      // Terminal Window Title Bar
+                      Box {
+                        fill: width
+                        padding: [8, 5]
+                        background: alpha(surface, 0.95)
+                        Row {
+                          gap: 6
+                          align: center
+                          Text {
+                            text: activeLane.session_id != null && activeLane.session_id != ""
+                              ? "TTY // ${activeLane.session_id}"
+                              : "TTY // STOPPED (TAP RESUME)"
+                            font: pixelBold
+                            fontSize: 8
+                            color: activeLane.session_id != null && activeLane.session_id != "" ? green : muted
+                            weight: 1
+                            maxLines: 1
+                          }
+                          if activeLane.session_id != null && activeLane.session_id != "" {
+                            Box {
+                              width: 54
+                              padding: [3, 3]
+                              background: treeTermMode == "tty" ? alpha(green, 0.25) : alpha(background, 0.7)
+                              border: 1
+                              borderColor: treeTermMode == "tty" ? green : border
+                              radius: 0
+                              onTap: treeTermMode = "tty"
+                              Text { text: "LIVE"; font: pixelBold; fontSize: 7; color: treeTermMode == "tty" ? green : muted; align: center }
+                            }
+                            Box {
+                              width: 54
+                              padding: [3, 3]
+                              background: treeTermMode == "tail" ? alpha(cyan, 0.25) : alpha(background, 0.7)
+                              border: 1
+                              borderColor: treeTermMode == "tail" ? bright_cyan : border
+                              radius: 0
+                              onTap: treeTermMode = "tail"
+                              Text { text: "TAIL"; font: pixelBold; fontSize: 7; color: treeTermMode == "tail" ? bright_cyan : muted; align: center }
+                            }
+                          }
+                        }
+                      }
+
+                      // Real interactive foot Terminal attached to this worktree's tmux session
+                      if activeLane.session_id != null && activeLane.session_id != "" && treeTermMode == "tty" {
+                        for ln in graphLanes key ln.branch {
+                          if ln.branch == activeLane.branch && ln.session_id != null && ln.session_id != "" {
+                            Terminal {
+                              command: "tmux attach -t ${sh(ln.session_id)}"
+                              fontSize: 7
+                              height: 220
+                              fill: width
+                            }
+                          }
+                        }
+                      }
+
+                      // Live tmux screen tail mirror (always shown in TAIL mode or for instant glance)
+                      if activeLane.session_id != null && activeLane.session_id != "" {
+                        Box {
+                          fill: width
+                          padding: [8, 7]
+                          background: #0a0f18
+                          border: 1
+                          borderColor: alpha(border, 0.5)
+                          Column {
+                            gap: 2
+                            let plines = activeLane.pane_lines ?? []
+                            if len(plines) == 0 {
+                              Text { text: "(waiting for terminal output...)"; font: mono; fontSize: 9; color: muted }
+                            } else {
+                              for pl in (treeTermMode == "tail" ? plines : reverse(take(reverse(plines), 5))) {
+                                Text { text: pl; font: mono; fontSize: 9; color: #c8d6e5; maxLines: 1 }
+                              }
+                            }
+                          }
+                        }
+                      }
                     }
                   }
 

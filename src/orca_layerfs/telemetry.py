@@ -30,20 +30,40 @@ TELEMETRY_SCHEMA = pa.schema([
     pa.field("dirty_files", pa.int32()),
 ])
 
-COMPACT_THRESHOLD_BYTES = 512 * 1024  # compact hot IPC log into Parquet every 512 KiB
+COMPACT_THRESHOLD_BYTES = 512 * 1024  # compact sealed WAL segments into Parquet every 512 KiB
+WAL_SEGMENT_BYTES = 128 * 1024        # rotate immutable Arrow IPC WAL segments at 128 KiB (Track 05)
 
 
 class ArrowTelemetry:
-    """High-throughput Apache Arrow IPC + Parquet telemetry writer for multi-agent sessions."""
+    """Segmented LSM Arrow IPC WAL + ZSTD Parquet telemetry writer (StepFun-5 Track 05)."""
 
     def __init__(self, root: Path) -> None:
         self.dir = root / "telemetry"
+        self.wal_dir = self.dir / "wal"
         self.dir.mkdir(parents=True, exist_ok=True)
+        self.wal_dir.mkdir(parents=True, exist_ok=True)
         self.hot_ipc = self.dir / "hot.arrowlog"
         self.parquet_path = self.dir / "sessions.parquet"
 
+    def _active_wal_path(self) -> Path:
+        segs = sorted(self.wal_dir.glob("seg-*.arrowlog"))
+        if segs and segs[-1].stat().st_size < WAL_SEGMENT_BYTES:
+            return segs[-1]
+        next_idx = (int(segs[-1].stem.split("-")[1]) + 1) if segs else 1
+        return self.wal_dir / f"seg-{next_idx:05d}.arrowlog"
+
+    def _total_wal_bytes(self) -> int:
+        total = self.hot_ipc.stat().st_size if self.hot_ipc.exists() else 0
+        if self.wal_dir.is_dir():
+            for p in self.wal_dir.glob("*.arrowlog"):
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
+        return total
+
     def append_batch(self, rows: list[dict[str, Any]]) -> int:
-        """Append a batch of session snapshots as a single Arrow IPC RecordBatch frame."""
+        """Append a group-commit batch of session snapshots as 1 Arrow IPC frame to the active WAL segment."""
         if not rows:
             return 0
         ts = int(time.time() * 1000)
@@ -64,18 +84,21 @@ class ArrowTelemetry:
         with ipc.new_stream(sink, TELEMETRY_SCHEMA) as writer:
             writer.write_batch(batch)
         frame = sink.getvalue().to_pybytes()
-        with open(self.hot_ipc, "ab") as f:
-            f.write(struct.pack("<I", len(frame)))
-            f.write(frame)
+        seg = self._active_wal_path()
+        fd = os.open(str(seg), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o644)
+        try:
+            os.write(fd, struct.pack("<I", len(frame)) + frame)
+        finally:
+            os.close(fd)
 
-        if self.hot_ipc.stat().st_size >= COMPACT_THRESHOLD_BYTES:
+        if self._total_wal_bytes() >= COMPACT_THRESHOLD_BYTES:
             self.compact()
         return len(rows)
 
-    def read_hot_tables(self) -> list[pa.Table]:
-        if not self.hot_ipc.exists():
+    def _decode_wal_file(self, path: Path) -> list[pa.Table]:
+        if not path.exists():
             return []
-        data = self.hot_ipc.read_bytes()
+        data = path.read_bytes()
         pos = 0
         n = len(data)
         tables: list[pa.Table] = []
@@ -90,12 +113,22 @@ class ArrowTelemetry:
                 tables.append(reader.read_all())
         return tables
 
+    def read_hot_tables(self) -> list[pa.Table]:
+        tables = self._decode_wal_file(self.hot_ipc)
+        if self.wal_dir.is_dir():
+            for seg in sorted(self.wal_dir.glob("*.arrowlog")):
+                tables.extend(self._decode_wal_file(seg))
+        return tables
+
     def compact(self) -> dict[str, Any]:
-        """Merge hot Arrow IPC stream frames into ZSTD-compressed Apache Parquet."""
+        """Merge segmented Arrow IPC WAL files into ZSTD-compressed Apache Parquet."""
+        segs = sorted(self.wal_dir.glob("*.arrowlog")) if self.wal_dir.is_dir() else []
         tables: list[pa.Table] = []
         if self.parquet_path.exists():
             tables.append(pq.read_table(str(self.parquet_path)))
-        tables.extend(self.read_hot_tables())
+        tables.extend(self._decode_wal_file(self.hot_ipc))
+        for seg in segs:
+            tables.extend(self._decode_wal_file(seg))
         if not tables:
             return {"ok": True, "rows": 0}
         merged = pa.concat_tables(tables)
@@ -104,10 +137,15 @@ class ArrowTelemetry:
         os.replace(tmp, self.parquet_path)
         if self.hot_ipc.exists():
             self.hot_ipc.unlink()
+        for seg in segs:
+            try:
+                seg.unlink()
+            except OSError:
+                pass
         return {"ok": True, "rows": merged.num_rows, "bytes": self.parquet_path.stat().st_size}
 
     def stats(self) -> dict[str, Any]:
-        hot_bytes = self.hot_ipc.stat().st_size if self.hot_ipc.exists() else 0
+        hot_bytes = self._total_wal_bytes()
         pq_bytes = self.parquet_path.stat().st_size if self.parquet_path.exists() else 0
         pq_rows = pq.read_metadata(str(self.parquet_path)).num_rows if self.parquet_path.exists() else 0
         return {"hot_ipc_bytes": hot_bytes, "parquet_bytes": pq_bytes, "archived_rows": pq_rows}

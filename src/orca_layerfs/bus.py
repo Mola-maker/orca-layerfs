@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import struct
@@ -27,6 +28,9 @@ from .arrow_store import DEFAULT_HOME, _atomic_write_bytes, _now_ms
 
 COMPACT_THRESHOLD_BYTES = 256 * 1024
 RECENT_CACHE_LIMIT = 40
+NUM_SHARDS = 16
+DEDUP_BLOB_MIN_BYTES = 512
+BLOB_REF_PREFIX = "@blob:"
 
 
 def _bus_schema():
@@ -57,11 +61,52 @@ class ArrowMessageBus:
     def __init__(self, home: Path | str | None = None) -> None:
         self.home = Path(home) if home else DEFAULT_HOME
         self.dir = self.home / "bus"
+        self.shards_dir = self.dir / "shards"
+        self.blobs_dir = self.dir / "blobs"
         self.dir.mkdir(parents=True, exist_ok=True)
+        self.shards_dir.mkdir(parents=True, exist_ok=True)
+        self.blobs_dir.mkdir(parents=True, exist_ok=True)
         self.hot_ipc = self.dir / "hot.arrowlog"
         self.parquet_path = self.dir / "messages.parquet"
         self.recent_path = self.dir / "recent.json"
+        self.recent_jsonl_path = self.dir / "recent.jsonl"
         self.lock_path = self.dir / "bus.lock"
+
+    def _shard_path(self, key: str) -> Path:
+        h = hashlib.blake2b(key.encode("utf-8", errors="ignore"), digest_size=2).digest()
+        sid = int.from_bytes(h, "little") % NUM_SHARDS
+        return self.shards_dir / f"shard-{sid:02d}.arrowlog"
+
+    def _maybe_dedup_body(self, body: str) -> str:
+        """Content-address repeated large payloads (>=512B) into ZSTD blobs (Track 09)."""
+        raw = body.encode("utf-8")
+        if len(raw) < DEDUP_BLOB_MIN_BYTES or body.startswith(BLOB_REF_PREFIX):
+            return body
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        bpath = self.blobs_dir / f"{digest}.zst"
+        if not bpath.exists():
+            import zstandard as zstd
+
+            comp = zstd.ZstdCompressor(level=3).compress(raw)
+            if len(comp) + 32 < len(raw):
+                _atomic_write_bytes(bpath, comp)
+            else:
+                return body
+        return f"{BLOB_REF_PREFIX}{digest}"
+
+    def _resolve_body(self, body: str) -> str:
+        if not body.startswith(BLOB_REF_PREFIX):
+            return body
+        digest = body[len(BLOB_REF_PREFIX) :].strip()
+        bpath = self.blobs_dir / f"{digest}.zst"
+        if not bpath.exists():
+            return body
+        try:
+            import zstandard as zstd
+
+            return zstd.ZstdDecompressor().decompress(bpath.read_bytes()).decode("utf-8", errors="replace")
+        except Exception:
+            return body
 
     @contextlib.contextmanager
     def _lock(self, exclusive: bool = True):
@@ -75,13 +120,27 @@ class ArrowMessageBus:
             os.close(fd)
 
     def _read_recent_unlocked(self) -> list[dict[str, Any]]:
-        if not self.recent_path.exists():
-            return []
-        try:
-            data = json.loads(self.recent_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
-        except Exception:
-            return []
+        rows: list[dict[str, Any]] = []
+        if self.recent_jsonl_path.exists():
+            try:
+                raw_lines = self.recent_jsonl_path.read_bytes().splitlines()[-RECENT_CACHE_LIMIT * 2 :]
+                for ln in raw_lines:
+                    if not ln.strip():
+                        continue
+                    try:
+                        rows.append(json.loads(ln))
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+        if not rows and self.recent_path.exists():
+            try:
+                data = json.loads(self.recent_path.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    rows = data
+            except Exception:
+                pass
+        return rows[-RECENT_CACHE_LIMIT:]
 
     def post(
         self,
@@ -95,13 +154,15 @@ class ArrowMessageBus:
         branch: str = "",
         commit_id: str = "",
     ) -> dict[str, Any]:
-        """Append a message as an Apache Arrow IPC RecordBatch + update sub-ms ring cache."""
+        """Lock-free sharded O_APPEND Arrow IPC post + O_APPEND recent tail (StepFun-5 Track 04+09)."""
         import pyarrow as pa
         import pyarrow.ipc as ipc
 
         ts = _now_ms()
         msg_id = uuid.uuid4().hex[:10]
         agent = (sender_agent or sender).strip().lower()
+        clean_body = body.strip()
+        stored_body = self._maybe_dedup_body(clean_body)
         row = {
             "msg_id": msg_id,
             "ts_ms": ts,
@@ -110,7 +171,7 @@ class ArrowMessageBus:
             "sender_agent": agent,
             "recipient": recipient or "all",
             "kind": kind or "chat",
-            "body": body.strip(),
+            "body": stored_body,
             "project": project or "",
             "branch": branch or "",
             "commit_id": commit_id or "",
@@ -122,22 +183,34 @@ class ArrowMessageBus:
         with ipc.new_stream(sink, schema) as writer:
             writer.write_batch(batch)
         frame = sink.getvalue().to_pybytes()
+        packet = struct.pack("<I", len(frame)) + frame
 
-        with self._lock(exclusive=True):
-            with open(self.hot_ipc, "ab") as f:
-                f.write(struct.pack("<I", len(frame)))
-                f.write(frame)
+        # Per-sender sharded atomic O_APPEND write (zero global lock contention across 10+ agents!)
+        shard_path = self._shard_path(f"{sender}:{agent}")
+        fd = os.open(str(shard_path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o644)
+        try:
+            os.write(fd, packet)
+            shard_size = os.fstat(fd).st_size
+        finally:
+            os.close(fd)
 
-            recent = self._read_recent_unlocked()
-            cache_row = dict(row)
-            cache_row["time"] = _fmt_clock(ts)
-            recent.append(cache_row)
-            if len(recent) > RECENT_CACHE_LIMIT:
-                recent = recent[-RECENT_CACHE_LIMIT:]
-            _atomic_write_bytes(self.recent_path, json.dumps(recent, ensure_ascii=False).encode("utf-8"))
+        # Single-syscall lock-free O_APPEND recent cache for sub-ms HUD reads
+        cache_row = dict(row)
+        cache_row["body"] = clean_body
+        cache_row["time"] = _fmt_clock(ts)
+        line_bytes = (json.dumps(cache_row, ensure_ascii=False) + "\n").encode("utf-8")
+        rfd = os.open(str(self.recent_jsonl_path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o644)
+        try:
+            os.write(rfd, line_bytes)
+        finally:
+            os.close(rfd)
 
-            if self.hot_ipc.stat().st_size >= COMPACT_THRESHOLD_BYTES:
-                self._compact_unlocked()
+        # Non-blocking epoch seal & compact only when this shard crosses threshold
+        if shard_size >= COMPACT_THRESHOLD_BYTES:
+            try:
+                self.compact()
+            except Exception:
+                pass
 
         return cache_row
 
@@ -146,84 +219,139 @@ class ArrowMessageBus:
         rows = self._read_recent_unlocked()
         return list(reversed(rows[-limit:]))
 
+    def _decode_ipc_file(self, path: Path) -> list[Any]:
+        import pyarrow as pa
+        import pyarrow.ipc as ipc
+
+        if not path.exists():
+            return []
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return []
+        out = []
+        pos = 0
+        n = len(data)
+        while pos + 4 <= n:
+            (flen,) = struct.unpack_from("<I", data, pos)
+            pos += 4
+            if pos + flen > n:
+                break
+            buf = pa.py_buffer(memoryview(data)[pos : pos + flen])
+            pos += flen
+            try:
+                with ipc.open_stream(buf) as reader:
+                    out.append(reader.read_all())
+            except Exception:
+                continue
+        return out
+
     def read_all(
         self,
         recipient: str | None = None,
         team_id: str | None = None,
         limit: int = 30,
     ) -> list[dict[str, Any]]:
-        """Read full history across ZSTD Parquet archive + hot Arrow IPC frames."""
+        """Vectorized PyArrow read across Parquet archive + all sharded Arrow IPC streams."""
         import pyarrow as pa
-        import pyarrow.ipc as ipc
+        import pyarrow.compute as pc
         import pyarrow.parquet as pq
 
         tables: list[pa.Table] = []
         with self._lock(exclusive=False):
             if self.parquet_path.exists():
                 tables.append(pq.read_table(str(self.parquet_path)))
-            if self.hot_ipc.exists():
-                data = self.hot_ipc.read_bytes()
-                pos = 0
-                n = len(data)
-                while pos + 4 <= n:
-                    (flen,) = struct.unpack_from("<I", data, pos)
-                    pos += 4
-                    if pos + flen > n:
-                        break
-                    buf = pa.py_buffer(memoryview(data)[pos : pos + flen])
-                    pos += flen
-                    with ipc.open_stream(buf) as reader:
-                        tables.append(reader.read_all())
+            tables.extend(self._decode_ipc_file(self.hot_ipc))
+            if self.shards_dir.is_dir():
+                for sp in sorted(self.shards_dir.glob("*.arrowlog")):
+                    tables.extend(self._decode_ipc_file(sp))
+                for sp in sorted(self.shards_dir.glob("*.sealed")):
+                    tables.extend(self._decode_ipc_file(sp))
 
         if not tables:
             return []
         merged = pa.concat_tables(tables)
-        rows = merged.to_pylist()
+        # Pushdown team_id filter in Arrow C++ before converting to Python
         if team_id:
-            rows = [r for r in rows if r["team_id"] == team_id]
+            merged = merged.filter(pc.equal(merged["team_id"], team_id))
         if recipient:
             r_low = recipient.lower()
-            rows = [
-                r
-                for r in rows
-                if r["recipient"].lower() in ("all", r_low)
-                or r["sender"].lower() == r_low
-            ]
-        rows.sort(key=lambda r: r["ts_ms"], reverse=True)
-        out = rows[:limit]
+            rec_l = pc.utf8_lower(merged["recipient"])
+            snd_l = pc.utf8_lower(merged["sender"])
+            mask = pc.or_(pc.or_(pc.equal(rec_l, "all"), pc.equal(rec_l, r_low)), pc.equal(snd_l, r_low))
+            merged = merged.filter(mask)
+        if merged.num_rows == 0:
+            return []
+
+        # Sort descending by ts_ms in Arrow C++ and slice top `limit`
+        order = pc.sort_indices(merged["ts_ms"], sort_keys=[("ts_ms", "descending")]) if hasattr(merged["ts_ms"], "combine_chunks") else None
+        if merged.num_rows > 1:
+            idx = pc.array_sort_indices(merged["ts_ms"], order="descending")
+            merged = merged.take(idx.slice(0, limit))
+        else:
+            merged = merged.slice(0, limit)
+
+        out = merged.to_pylist()
         for r in out:
+            r["body"] = self._resolve_body(r["body"])
             r["time"] = _fmt_clock(r["ts_ms"])
         return out
 
     def _compact_unlocked(self) -> dict[str, Any]:
         import pyarrow as pa
-        import pyarrow.ipc as ipc
         import pyarrow.parquet as pq
+
+        # Epoch-seal active shards via atomic rename so concurrent writers immediately open fresh shards
+        sealed: list[Path] = []
+        stamp = f"{_now_ms()}-{uuid.uuid4().hex[:4]}"
+        if self.hot_ipc.exists() and self.hot_ipc.stat().st_size > 0:
+            s_hot = self.shards_dir / f"legacy-{stamp}.sealed"
+            try:
+                os.replace(self.hot_ipc, s_hot)
+                sealed.append(s_hot)
+            except OSError:
+                pass
+        if self.shards_dir.is_dir():
+            for sp in sorted(self.shards_dir.glob("*.arrowlog")):
+                if sp.stat().st_size == 0:
+                    continue
+                target = sp.with_name(f"{sp.stem}-{stamp}.sealed")
+                try:
+                    os.replace(sp, target)
+                    sealed.append(target)
+                except OSError:
+                    continue
+            for sp in sorted(self.shards_dir.glob("*.sealed")):
+                if sp not in sealed:
+                    sealed.append(sp)
 
         tables: list[pa.Table] = []
         if self.parquet_path.exists():
             tables.append(pq.read_table(str(self.parquet_path)))
-        if self.hot_ipc.exists():
-            data = self.hot_ipc.read_bytes()
-            pos = 0
-            n = len(data)
-            while pos + 4 <= n:
-                (flen,) = struct.unpack_from("<I", data, pos)
-                pos += 4
-                if pos + flen > n:
-                    break
-                buf = pa.py_buffer(memoryview(data)[pos : pos + flen])
-                pos += flen
-                with ipc.open_stream(buf) as reader:
-                    tables.append(reader.read_all())
+        for sp in sealed:
+            tables.extend(self._decode_ipc_file(sp))
         if not tables:
             return {"ok": True, "rows": 0}
+
         merged = pa.concat_tables(tables)
         tmp = self.parquet_path.with_suffix(".parquet.tmp")
         pq.write_table(merged, str(tmp), compression="zstd", use_dictionary=True)
         os.replace(tmp, self.parquet_path)
-        if self.hot_ipc.exists():
-            self.hot_ipc.unlink()
+        for sp in sealed:
+            try:
+                sp.unlink()
+            except OSError:
+                pass
+
+        # Trim recent.jsonl ring to last RECENT_CACHE_LIMIT rows
+        recent = self._read_recent_unlocked()
+        if recent:
+            _atomic_write_bytes(
+                self.recent_jsonl_path,
+                ("\n".join(json.dumps(r, ensure_ascii=False) for r in recent) + "\n").encode("utf-8"),
+            )
+            _atomic_write_bytes(self.recent_path, json.dumps(recent, ensure_ascii=False).encode("utf-8"))
+
         return {"ok": True, "rows": merged.num_rows, "bytes": self.parquet_path.stat().st_size}
 
     def compact(self) -> dict[str, Any]:

@@ -82,9 +82,9 @@ AGENT_ENV_SPECS: dict[str, dict[str, Any]] = {
     },
     "pi": {
         "env_var": "PI_CODING_AGENT_DIR",
-        "real_dir": "~/.pi",
-        "cred_files": ["agent", "auth.json", "models.json", "settings.json"],
-        "auth_markers": ["~/.pi/agent/auth.json", "~/.pi/auth.json"],
+        "real_dir": "~/.pi/agent",
+        "cred_files": ["auth.json", "models.json", "models-store.json", "settings.json", "themes"],
+        "auth_markers": ["~/.pi/agent/auth.json", "~/.pi/agent/models.json"],
         "mcp_file": "mcp.json",
         "mcp_format": "standard_json",
     },

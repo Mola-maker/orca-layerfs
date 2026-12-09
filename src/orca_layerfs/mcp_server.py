@@ -177,6 +177,31 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "datafusion_sql",
+        "description": "Run Apache DataFusion 55 vectorized SQL directly over LayerFS Arrow/Parquet tables (commits, blobs, bus, telemetry, manifest, docs).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["sql"],
+            "properties": {
+                "sql": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "fast_trigram_search",
+        "description": "Sub-5ms mmap Arrow Feather trigram + 64-bit Bloom full-text search across project code and Arrow Bus messages.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "kind": {"type": "string", "enum": ["", "code", "bus"]},
+                "limit": {"type": "integer"},
+            },
+        },
+    },
 ]
 
 
@@ -330,6 +355,10 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return _fast_batch_search(args.get("queries") or [], cwd=args.get("cwd") or env_ws, glob_pat=args.get("glob", ""))
     if name == "fast_run_checks":
         return _fast_run_checks(args.get("commands") or [], cwd=args.get("cwd") or env_ws, timeout_s=int(args.get("timeout_s", 30)))
+    if name == "datafusion_sql":
+        return orca.sql(args["sql"], limit=int(args.get("limit", 100)))
+    if name == "fast_trigram_search":
+        return orca.fast_search(args["query"], kind=args.get("kind", ""), limit=int(args.get("limit", 20)))
 
     raise KeyError(f"unknown tool: {name}")
 

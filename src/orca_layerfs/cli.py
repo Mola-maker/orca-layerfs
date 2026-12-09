@@ -205,6 +205,18 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="Show LayerFS-Arrow store summary & dedup ratio")
     sub.add_parser("compact-telemetry", help="Compact hot Arrow IPC telemetry into ZSTD Parquet")
 
+    p_sql = sub.add_parser("sql", help="Run Apache DataFusion 55 SQL over LayerFS Arrow/Parquet tables")
+    p_sql.add_argument("query", help="SQL query (tables: commits, blobs, bus, telemetry, manifest, docs)")
+    p_sql.add_argument("--limit", type=int, default=100)
+
+    p_idx = sub.add_parser("index", help="Build mmap Arrow Feather trigram + Bloom search index")
+    p_idx.add_argument("--project", default="")
+
+    p_src = sub.add_parser("search", help="Sub-5ms Arrow trigram + Bloom search across code and bus")
+    p_src.add_argument("query")
+    p_src.add_argument("--kind", default="", choices=["", "code", "bus"])
+    p_src.add_argument("--limit", type=int, default=20)
+
     args = parser.parse_args(argv)
     orca = OrcaOrchestrator()
 
@@ -313,6 +325,12 @@ def main(argv: list[str] | None = None) -> int:
             _out(orca.store.summary())
         elif args.cmd == "compact-telemetry":
             _out(orca.telemetry.compact())
+        elif args.cmd == "sql":
+            _out(orca.sql(args.query, limit=args.limit))
+        elif args.cmd == "index":
+            _out(orca.build_search_index(project=args.project))
+        elif args.cmd == "search":
+            _out(orca.fast_search(args.query, kind=args.kind, limit=args.limit))
         return 0
     except Exception as exc:
         _out({"ok": False, "error": str(exc)})

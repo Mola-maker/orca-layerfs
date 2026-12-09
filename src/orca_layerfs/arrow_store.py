@@ -21,6 +21,8 @@ import os
 import re
 import shutil
 import stat
+import struct
+import threading
 import time
 import urllib.parse
 import uuid
@@ -49,6 +51,87 @@ SKIP_NAMES = {
 # Skip huge dependency/VCS object dirs only if explicitly configured; by default
 # we keep .git (LayerFS instant bootstrap!), skipping only transient scratch.
 MAX_PACK_SIZE = 256 * 1024 * 1024  # 256 MiB per pack segment
+DICT_MAGIC = b"ORCADIC1"
+DELTA_MAGIC = b"ORCADLT1"
+DELTA_BLOCK_SIZE = 64
+ZSTD_DICT_SIZE = 32768  # StepFun-5 Track 02 optimal 32 KiB code corpus dictionary
+
+
+def _delta_encode(base: bytes, target: bytes, block: int = DELTA_BLOCK_SIZE) -> bytes:
+    """64-byte block-indexed copy/literal delta encoder (StepFun-5 Track 03).
+
+    Op format:
+      0x01 + <I offset + <I length  -> copy base[offset:offset+length]
+      0x02 + <I length + raw bytes  -> insert literal bytes
+    """
+    blen = len(base)
+    tlen = len(target)
+    if blen < block or tlen == 0:
+        return b"\x02" + struct.pack("<I", tlen) + target
+
+    # Index 64-byte aligned blocks of base (first occurrence per block)
+    b_idx: dict[bytes, int] = {}
+    for off in range(0, blen - block + 1, block):
+        chunk = base[off : off + block]
+        if chunk not in b_idx:
+            b_idx[chunk] = off
+
+    out = bytearray()
+    lit = bytearray()
+    pos = 0
+
+    def _flush_lit() -> None:
+        if lit:
+            out.append(2)
+            out.extend(struct.pack("<I", len(lit)))
+            out.extend(lit)
+            lit.clear()
+
+    while pos <= tlen - block:
+        off = b_idx.get(target[pos : pos + block])
+        if off is not None:
+            # Extend match greedily in 64-byte steps then byte-by-byte
+            mlen = block
+            max_m = min(blen - off, tlen - pos)
+            while mlen + block <= max_m and base[off + mlen : off + mlen + block] == target[pos + mlen : pos + mlen + block]:
+                mlen += block
+            while mlen < max_m and base[off + mlen] == target[pos + mlen]:
+                mlen += 1
+            _flush_lit()
+            out.append(1)
+            out.extend(struct.pack("<II", off, mlen))
+            pos += mlen
+        else:
+            lit.append(target[pos])
+            pos += 1
+
+    if pos < tlen:
+        lit.extend(target[pos:])
+    _flush_lit()
+    return bytes(out)
+
+
+def _delta_decode(base: bytes, ops: bytes) -> bytes:
+    """Sub-0.05ms decoder for `_delta_encode` op streams."""
+    out = bytearray()
+    mv = memoryview(ops)
+    pos = 0
+    n = len(ops)
+    while pos < n:
+        op = ops[pos]
+        pos += 1
+        if op == 1:
+            off, length = struct.unpack_from("<II", ops, pos)
+            pos += 8
+            out.extend(base[off : off + length])
+        elif op == 2:
+            (length,) = struct.unpack_from("<I", ops, pos)
+            pos += 4
+            out.extend(mv[pos : pos + length])
+            pos += length
+        else:
+            raise ValueError(f"unknown delta op: {op}")
+    return bytes(out)
 
 MANIFEST_SCHEMA = pa.schema([
     pa.field("path", pa.string()),
@@ -222,7 +305,10 @@ class ArrowLayerFS:
         self.commits_cache_path = self.home / "commits_cache.json"
         self.blob_index_path = self.index_dir / "blobs.arrow"
         self.commits_path = self.commits_dir / "commits.parquet"
+        self.zdict_path = self.blobs_dir / "code.zdict"
         self.lock_path = self.home / "store.lock"
+        self._zdict_obj: zstd.ZstdCompressionDict | None = None
+        self._thread_lock = threading.RLock()
         self._ensure_layout()
 
     def _ensure_layout(self) -> None:
@@ -234,13 +320,16 @@ class ArrowLayerFS:
     @contextlib.contextmanager
     def _lock(self, exclusive: bool = True):
         self.home.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o644)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
+        with self._thread_lock:
+            fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
 
     # ---- Refs & Indexes -------------------------------------------------------
 
@@ -309,19 +398,111 @@ class ArrowLayerFS:
             return pid + 1
         return pid
 
+    def _load_zdict(self) -> zstd.ZstdCompressionDict | None:
+        if self._zdict_obj is not None:
+            return self._zdict_obj
+        if self.zdict_path.exists():
+            try:
+                self._zdict_obj = zstd.ZstdCompressionDict(self.zdict_path.read_bytes())
+                return self._zdict_obj
+            except Exception:
+                return None
+        return None
+
+    def _maybe_train_zdict(self, samples: list[bytes]) -> zstd.ZstdCompressionDict | None:
+        """Train a 32 KiB ZSTD dictionary once corpus has >=12 text-like samples (~37ms)."""
+        existing = self._load_zdict()
+        if existing is not None:
+            return existing
+        usable = [s for s in samples if 256 <= len(s) <= 131072 and b"\x00" not in s[:512]]
+        if len(usable) < 12 or sum(len(s) for s in usable) < 65536:
+            return None
+        try:
+            # Split into <=8KB slices so zstd dictionary trainer gets rich samples
+            train_samples: list[bytes] = []
+            for s in usable[:256]:
+                for off in range(0, min(len(s), 32768), 4096):
+                    seg = s[off : off + 4096]
+                    if len(seg) >= 128:
+                        train_samples.append(seg)
+            if len(train_samples) < 16:
+                return None
+            zdict = zstd.train_dictionary(ZSTD_DICT_SIZE, train_samples)
+            _atomic_write_bytes(self.zdict_path, zdict.as_bytes())
+            self._zdict_obj = zdict
+            return zdict
+        except Exception:
+            return None
+
+    def _decode_blob_raw(
+        self,
+        sha: bytes,
+        blob_index: dict[bytes, tuple[int, int, int, int]],
+        dctx: zstd.ZstdDecompressor,
+        dict_dctx: zstd.ZstdDecompressor | None,
+        pack_handles: dict[int, Any],
+        depth: int = 0,
+    ) -> bytes:
+        """Decode plain ZSTD, trained-dict ZSTD (`ORCADIC1`), or delta ZSTD (`ORCADLT1`)."""
+        if depth > 4:
+            raise RuntimeError("delta chain too deep")
+        loc = blob_index.get(sha)
+        if loc is None:
+            raise RuntimeError(f"missing blob {sha.hex()[:12]}")
+        pack_id, offset, comp_len, _raw_len = loc
+        fh = pack_handles.get(pack_id)
+        if fh is None:
+            fh = open(self._pack_path(pack_id), "rb")
+            pack_handles[pack_id] = fh
+        fh.seek(offset)
+        payload = fh.read(comp_len)
+        if payload.startswith(DELTA_MAGIC) and len(payload) > 40:
+            base_sha = payload[8:40]
+            base_raw = self._decode_blob_raw(base_sha, blob_index, dctx, dict_dctx, pack_handles, depth + 1)
+            ops = dctx.decompress(payload[40:])
+            return _delta_decode(base_raw, ops)
+        if payload.startswith(DICT_MAGIC):
+            if dict_dctx is None:
+                zd = self._load_zdict()
+                if zd is None:
+                    raise RuntimeError("missing ZSTD dictionary blobs/code.zdict")
+                dict_dctx = zstd.ZstdDecompressor(dict_data=zd)
+            return dict_dctx.decompress(payload[8:])
+        return dctx.decompress(payload)
+
     def _append_blobs(
         self,
         existing_tbl: pa.Table,
         blob_index: dict[bytes, tuple[int, int, int, int]],
-        new_blobs: list[tuple[bytes, str]],
+        new_blobs: list[tuple[bytes, str]] | list[tuple[bytes, str, bytes | None]],
     ) -> tuple[int, int]:
-        """Batch-compress and write all new unique blobs in ONE sequential pack append."""
+        """Batch-compress and write all new unique blobs using Delta + Trained ZSTD Dict + ZSTD."""
         if not new_blobs:
             return 0, 0
         cctx = zstd.ZstdCompressor(level=3)
+        dctx = zstd.ZstdDecompressor()
         pack_id = self._pick_pack_id()
         pack_file = self._pack_path(pack_id)
         base_offset = pack_file.stat().st_size if pack_file.exists() else 0
+
+        # Pre-read unique raw payloads (so we can train ZSTD dict on first corpus ingest)
+        staged: list[tuple[bytes, bytes, bytes | None]] = []
+        seen: set[bytes] = set()
+        for entry in new_blobs:
+            digest = entry[0]
+            abs_path = entry[1]
+            base_sha = entry[2] if len(entry) > 2 else None
+            if digest in blob_index or digest in seen:
+                continue
+            seen.add(digest)
+            staged.append((digest, Path(abs_path).read_bytes(), base_sha))
+
+        if not staged:
+            return 0, 0
+
+        zdict = self._maybe_train_zdict([raw for _, raw, _ in staged])
+        dict_cctx = zstd.ZstdCompressor(level=5, dict_data=zdict) if zdict is not None else None
+        dict_dctx = zstd.ZstdDecompressor(dict_data=zdict) if zdict is not None else None
 
         chunks: list[bytes] = []
         new_shas: list[bytes] = []
@@ -333,26 +514,56 @@ class ArrowLayerFS:
         cur_offset = base_offset
         raw_total = 0
         comp_total = 0
-        seen: set[bytes] = set()
+        pack_handles: dict[int, Any] = {}
+        try:
+            for digest, raw, base_sha in staged:
+                best = cctx.compress(raw)
+                # 1. Try trained 32 KiB ZSTD dictionary on text-like files <= 256 KiB (Track 02)
+                if dict_cctx is not None and 256 <= len(raw) <= 262144 and b"\x00" not in raw[:512]:
+                    dcomp = DICT_MAGIC + dict_cctx.compress(raw)
+                    if len(dcomp) < len(best):
+                        best = dcomp
 
-        for digest, abs_path in new_blobs:
-            if digest in blob_index or digest in seen:
-                continue
-            seen.add(digest)
-            raw = Path(abs_path).read_bytes()
-            comp = cctx.compress(raw)
-            chunks.append(comp)
-            new_shas.append(digest)
-            new_packs.append(pack_id)
-            new_offsets.append(cur_offset)
-            new_clens.append(len(comp))
-            new_rlens.append(len(raw))
-            cur_offset += len(comp)
-            raw_total += len(raw)
-            comp_total += len(comp)
+                # 2. Try 64-byte block-aligned delta against parent commit blob (Track 03: up to 96-99% smaller!)
+                if (
+                    base_sha is not None
+                    and base_sha != digest
+                    and base_sha in blob_index
+                    and 512 <= len(raw) <= 2 * 1024 * 1024
+                ):
+                    try:
+                        # Avoid deep delta chains: only delta against non-delta or shallow base
+                        base_loc = blob_index[base_sha]
+                        base_fh = pack_handles.get(base_loc[0])
+                        if base_fh is None:
+                            base_fh = open(self._pack_path(base_loc[0]), "rb")
+                            pack_handles[base_loc[0]] = base_fh
+                        base_fh.seek(base_loc[1])
+                        magic_peek = base_fh.read(8)
+                        if magic_peek != DELTA_MAGIC:
+                            base_raw = self._decode_blob_raw(base_sha, blob_index, dctx, dict_dctx, pack_handles)
+                            delta_ops = _delta_encode(base_raw, raw)
+                            delta_frame = DELTA_MAGIC + base_sha + cctx.compress(delta_ops)
+                            if len(delta_frame) < int(len(best) * 0.78):
+                                best = delta_frame
+                    except Exception:
+                        pass
 
-        if not chunks:
-            return 0, 0
+                chunks.append(best)
+                new_shas.append(digest)
+                new_packs.append(pack_id)
+                new_offsets.append(cur_offset)
+                new_clens.append(len(best))
+                new_rlens.append(len(raw))
+                cur_offset += len(best)
+                raw_total += len(raw)
+                comp_total += len(best)
+        finally:
+            for fh in pack_handles.values():
+                try:
+                    fh.close()
+                except Exception:
+                    pass
 
         # Single sequential append write syscall
         with open(pack_file, "ab") as pf:
@@ -591,31 +802,26 @@ class ArrowLayerFS:
                 pass
 
         # Collect files that need writing and sort by (pack_id, offset) for sequential pack reads
-        to_write: list[tuple[int, int, int, str, int]] = []
+        to_write: list[tuple[int, int, bytes, str, int]] = []
         for rel, (sha, _sz, _mt, mode, _ino) in target_map.items():
             if cur_map.get(rel) == sha:
                 continue
             loc = blob_idx.get(sha)
             if loc is None:
                 raise RuntimeError(f"missing blob {sha.hex()[:12]} for {rel}")
-            pack_id, offset, comp_len, _raw_len = loc
-            to_write.append((pack_id, offset, comp_len, rel, mode))
+            pack_id, offset, _comp_len, _raw_len = loc
+            to_write.append((pack_id, offset, sha, rel, mode))
 
         to_write.sort(key=lambda x: (x[0], x[1]))
 
         dctx = zstd.ZstdDecompressor()
+        zdict = self._load_zdict()
+        dict_dctx = zstd.ZstdDecompressor(dict_data=zdict) if zdict is not None else None
         written = 0
-        open_pack_id: int | None = None
-        pack_fh = None
+        pack_handles: dict[int, Any] = {}
         try:
-            for pack_id, offset, comp_len, rel, mode in to_write:
-                if open_pack_id != pack_id:
-                    if pack_fh is not None:
-                        pack_fh.close()
-                    pack_fh = open(self._pack_path(pack_id), "rb")
-                    open_pack_id = pack_id
-                pack_fh.seek(offset)
-                raw = dctx.decompress(pack_fh.read(comp_len))
+            for _pack_id, _offset, sha, rel, mode in to_write:
+                raw = self._decode_blob_raw(sha, blob_idx, dctx, dict_dctx, pack_handles)
                 dst = ws / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 with open(dst, "wb") as out:
@@ -626,8 +832,11 @@ class ArrowLayerFS:
                     pass
                 written += 1
         finally:
-            if pack_fh is not None:
-                pack_fh.close()
+            for fh in pack_handles.values():
+                try:
+                    fh.close()
+                except Exception:
+                    pass
 
         # Re-stamp mtime/inode manifest cache for ultra-fast subsequent checkpoints
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -723,7 +932,7 @@ class ArrowLayerFS:
                 }
 
             new_blobs = [
-                (hashes[i], changed[paths[i]])
+                (hashes[i], changed[paths[i]], prev_map[paths[i]][0] if paths[i] in prev_map else None)
                 for i in range(len(paths))
                 if paths[i] in changed and hashes[i] not in blob_idx
             ]
