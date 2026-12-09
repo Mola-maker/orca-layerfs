@@ -1,0 +1,177 @@
+{
+  "environment": {
+    "pyarrow": "26.0.1",
+    "threshold_bytes": 524288,
+    "segment_rows": 2048,
+    "note": "temporary dirs; filesystem page cache; fsync only where explicit"
+  },
+  "runs": {
+    "current_whole_file_group64": [
+      {
+        "group_rows": 64,
+        "fdatasync": false,
+        "rows": 100000,
+        "logical_json_bytes": 16289688,
+        "physical_bytes_written": 10869855,
+        "final_stored_bytes": 325394,
+        "write_amp_x": 0.6672844194437609,
+        "elapsed_ms": 2470.5684299742643,
+        "group_commit_p50_ms": 0.6129429998509295,
+        "group_commit_p95_ms": 3.4289580007680343,
+        "throughput_rows_s": 40476.51495370306,
+        "repeat": 1
+      },
+      {
+        "group_rows": 64,
+        "fdatasync": false,
+        "rows": 100000,
+        "logical_json_bytes": 16289688,
+        "physical_bytes_written": 10869855,
+        "final_stored_bytes": 325394,
+        "write_amp_x": 0.6672844194437609,
+        "elapsed_ms": 1193.2839589871946,
+        "group_commit_p50_ms": 0.18367199982094462,
+        "group_commit_p95_ms": 0.8225519995903596,
+        "throughput_rows_s": 83802.35001639968,
+        "repeat": 2
+      },
+      {
+        "group_rows": 64,
+        "fdatasync": false,
+        "rows": 100000,
+        "logical_json_bytes": 16289688,
+        "physical_bytes_written": 10869855,
+        "final_stored_bytes": 325394,
+        "write_amp_x": 0.6672844194437609,
+        "elapsed_ms": 899.3012209803055,
+        "group_commit_p50_ms": 0.17468799978814786,
+        "group_commit_p95_ms": 0.8101040002657101,
+        "throughput_rows_s": 111197.44715902035,
+        "repeat": 3
+      }
+    ],
+    "segmented_wal_group64": [
+      {
+        "group_rows": 64,
+        "fdatasync": false,
+        "rows": 100000,
+        "logical_json_bytes": 16289688,
+        "physical_bytes_written": 10544461,
+        "final_stored_bytes": 548237,
+        "write_amp_x": 0.647308960122502,
+        "elapsed_ms": 2864.280982990749,
+        "group_commit_p50_ms": 0.635103999684361,
+        "group_commit_p95_ms": 7.682188000217138,
+        "throughput_rows_s": 34912.77587423865,
+        "repeat": 1
+      },
+      {
+        "group_rows": 64,
+        "fdatasync": false,
+        "rows": 100000,
+        "logical_json_bytes": 16289688,
+        "physical_bytes_written": 10544461,
+        "final_stored_bytes": 548237,
+        "write_amp_x": 0.647308960122502,
+        "elapsed_ms": 497.3790070052928,
+        "group_commit_p50_ms": 0.18028599970421055,
+        "group_commit_p95_ms": 0.6071879997762153,
+        "throughput_rows_s": 201053.9218414095,
+        "repeat": 2
+      },
+      {
+        "group_rows": 64,
+        "fdatasync": false,
+        "rows": 100000,
+        "logical_json_bytes": 16289688,
+        "physical_bytes_written": 10544461,
+        "final_stored_bytes": 548237,
+        "write_amp_x": 0.647308960122502,
+        "elapsed_ms": 454.38648101298895,
+        "group_commit_p50_ms": 0.16039100046327803,
+        "group_commit_p95_ms": 0.7490620000680792,
+        "throughput_rows_s": 220076.97010937575,
+        "repeat": 3
+      }
+    ],
+    "segmented_wal_group64_fdatasync": [
+      {
+        "group_rows": 64,
+        "fdatasync": true,
+        "rows": 100000,
+        "logical_json_bytes": 16289688,
+        "physical_bytes_written": 10544461,
+        "final_stored_bytes": 548237,
+        "write_amp_x": 0.647308960122502,
+        "elapsed_ms": 1151.6455680257423,
+        "group_commit_p50_ms": 0.49012999988917727,
+        "group_commit_p95_ms": 1.8223440001747804,
+        "throughput_rows_s": 86832.2709489772,
+        "repeat": 1
+      },
+      {
+        "group_rows": 64,
+        "fdatasync": true,
+        "rows": 100000,
+        "logical_json_bytes": 16289688,
+        "physical_bytes_written": 10544461,
+        "final_stored_bytes": 548237,
+        "write_amp_x": 0.647308960122502,
+        "elapsed_ms": 973.3950890085907,
+        "group_commit_p50_ms": 0.2702599999793165,
+        "group_commit_p95_ms": 2.3823440005799057,
+        "throughput_rows_s": 102733.20785073064,
+        "repeat": 2
+      },
+      {
+        "group_rows": 64,
+        "fdatasync": true,
+        "rows": 100000,
+        "logical_json_bytes": 16289688,
+        "physical_bytes_written": 10544461,
+        "final_stored_bytes": 548237,
+        "write_amp_x": 0.647308960122502,
+        "elapsed_ms": 912.5990420025119,
+        "group_commit_p50_ms": 0.27924500000153785,
+        "group_commit_p95_ms": 1.9643229998109746,
+        "throughput_rows_s": 109577.14768204278,
+        "repeat": 3
+      }
+    ]
+  },
+  "medians": {
+    "current_whole_file_group64": {
+      "rows": 100000,
+      "logical_json_bytes": 16289688,
+      "physical_bytes_written": 10869855,
+      "final_stored_bytes": 325394,
+      "write_amp_x": 0.6672844194437609,
+      "elapsed_ms": 1193.2839589871946,
+      "group_commit_p50_ms": 0.18367199982094462,
+      "group_commit_p95_ms": 0.8225519995903596,
+      "throughput_rows_s": 83802.35001639968
+    },
+    "segmented_wal_group64": {
+      "rows": 100000,
+      "logical_json_bytes": 16289688,
+      "physical_bytes_written": 10544461,
+      "final_stored_bytes": 548237,
+      "write_amp_x": 0.647308960122502,
+      "elapsed_ms": 497.3790070052928,
+      "group_commit_p50_ms": 0.18028599970421055,
+      "group_commit_p95_ms": 0.7490620000680792,
+      "throughput_rows_s": 201053.9218414095
+    },
+    "segmented_wal_group64_fdatasync": {
+      "rows": 100000,
+      "logical_json_bytes": 16289688,
+      "physical_bytes_written": 10544461,
+      "final_stored_bytes": 548237,
+      "write_amp_x": 0.647308960122502,
+      "elapsed_ms": 973.3950890085907,
+      "group_commit_p50_ms": 0.27924500000153785,
+      "group_commit_p95_ms": 1.9643229998109746,
+      "throughput_rows_s": 102733.20785073064
+    }
+  }
+}

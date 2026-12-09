@@ -1,0 +1,68 @@
+{
+  "environment": {
+    "platform": "Linux-6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k-aarch64-with-glibc2.43",
+    "machine": "aarch64",
+    "python": "3.14.10",
+    "pyarrow": "26.0.1",
+    "cpu_count": 8,
+    "note": "proot/Android ARM64; wall-clock timings, no fsync; not a kernel-FUSE measurement"
+  },
+  "workload": {
+    "files": 1500,
+    "file_size": 8192,
+    "repeats": 3
+  },
+  "source": {
+    "files": 1500,
+    "logical_bytes": 12288000,
+    "allocated_bytes": 12288000
+  },
+  "hardlink_last": {
+    "files": 1500,
+    "logical_bytes": 12288000,
+    "allocated_bytes": 12288000
+  },
+  "reflink": {
+    "supported": false,
+    "error": "/pkg_25/module_1265.py' from '/root/.local/share/orca-layerfs/workspaces/orca-layerfs/t-a826-pi-08/.tmp/orca-track08-kp77jjqt/source/src/pkg_25/module_1265.py': Operation not supported\ncp: failed to clone '/root/.local/share/orca-layerfs/workspaces/orca-layerfs/t-a826-pi-08/.tmp/orca-track08-kp77jjqt/reflink-0/src/pkg_25/module_1260.py' from '/root/.local/share/orca-layerfs/workspaces/orca-layerfs/t-a826-pi-08/.tmp/orca-track08-kp77jjqt/source/src/pkg_25/module_1260.py': Operation not supported\n"
+  },
+  "hardlink": {
+    "copy_ms": 781.048,
+    "allocated_bytes": 12288000,
+    "new_file_data_allocated": false,
+    "in_place_mutation_isolated": false
+  },
+  "init": {
+    "ok": true,
+    "project": "track08",
+    "branch": "main",
+    "commit": "ed93fcf7676e",
+    "files": 1500,
+    "logical_bytes": 12288000,
+    "stored_bytes": 147138,
+    "elapsed_ms": 1116.76,
+    "source_dir": "/root/.local/share/orca-layerfs/workspaces/orca-layerfs/t-a826-pi-08/.tmp/orca-track08-kp77jjqt/source"
+  },
+  "arrow_manifest": {
+    "mmap_open_num_rows_ms": 0.343,
+    "to_python_map_ms": 1.057
+  },
+  "stat_cache": {
+    "cold_hash_all_ms": 543.818,
+    "warm_stat_only_ms": 199.806,
+    "stale_inode_hash_all_ms": 544.717,
+    "warm_files_hashed": 0,
+    "stale_files_hashed": 1500
+  },
+  "arrow_layerfs": {
+    "metadata_only_fork_ms": 9.412,
+    "fresh_materialize_ms": 1683.067,
+    "noop_materialize_ms": 278.661,
+    "unchanged_checkpoint_ms": 246.424,
+    "fresh_materialize": {
+      "files_written": 1500,
+      "logical_bytes": 12288000,
+      "allocated_bytes": 12288000
+    }
+  }
+}

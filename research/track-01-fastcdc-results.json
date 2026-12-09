@@ -1,0 +1,50 @@
+{
+  "environment": {
+    "python": "3.14.10",
+    "platform": "Linux-6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k-aarch64-with-glibc2.43",
+    "machine": "aarch64",
+    "cpu_count": 8,
+    "pyarrow": "26.0.1",
+    "zstandard": "0.25.0",
+    "cpu": "unknown"
+  },
+  "parameters": {
+    "minimum": 2048,
+    "average": 8192,
+    "maximum": 65536,
+    "zstd_level": 3,
+    "size": 4194304,
+    "repeats": 3
+  },
+  "cases": [
+    {
+      "logical_bytes": 4194332,
+      "whole_file": {
+        "new_blob_bytes": 4194332,
+        "new_compressed_bytes": 2194305,
+        "median_ms": 12.41,
+        "pack_bytes_after_repeated_edits": 4388238
+      },
+      "fastcdc": {
+        "chunk_count": 369,
+        "unique_chunks_after_edit": 370,
+        "reused_chunk_refs": -2884,
+        "mean_chunk_bytes": 11366.8,
+        "min_chunk_bytes": 44,
+        "max_chunk_bytes": 52195,
+        "initial_compressed_bytes": 2249900,
+        "initial_median_ms": null,
+        "initial_ms": 1567.8410930013342,
+        "edit_new_blob_bytes": 3253,
+        "edit_compressed_bytes": 3253,
+        "edit_median_ms": 1462.1987490008905,
+        "pack_bytes_after_edit": 2253153,
+        "arrow_index_and_refs_bytes": 28596,
+        "decode_median_ms": 8.951354000600986,
+        "decode_mib_per_s": 446.86
+      },
+      "edit_raw_savings_pct": 99.92
+    }
+  ],
+  "method": "Real ArrowLayerFS.checkpoint baseline; candidate reference FastCDC + real Arrow Feather index + real ZSTD chunk pack; 25-byte insertion at offset 1024."
+}

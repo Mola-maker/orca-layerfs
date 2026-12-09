@@ -1,76 +1,179 @@
 # Orca × LayerFS-Arrow
 
-High-performance multi-agent orchestrator, Apache Arrow-backed layered filesystem, and pixel-art Omalauncher HUD widget built specifically for **Arch Linux ARM under Android proot** (zero FUSE, zero Docker, zero systemd required).
+> **Pixel-Art Multi-Agent Command Center & Apache Arrow 26 + DataFusion 55 Layered Filesystem for Omalauncher (Arch Linux ARM64 · Android 15 proot)**
+>
+> 面向手机端 Omalauncher / Arch Linux ARM proot 环境打造的高性能多 Agent 编排中心、Apache Arrow + DataFusion 55 分层文件系统与像素风桌面看板（无需 FUSE / Docker / systemd）。
 
-## Architecture (v0.3 — Magpie Runtime Primitives + Cumora DAG Coordination)
+[![Tests](https://img.shields.io/badge/tests-23%2F23%20passing-4ade80?style=flat-square)](#verification--testing)
+[![Apache Arrow](https://img.shields.io/badge/Apache%20Arrow-26.0.1-38bdf8?style=flat-square)](#measured-mobile-arm64-benchmarks)
+[![Apache DataFusion](https://img.shields.io/badge/Apache%20DataFusion-55.0.0-8b5cf6?style=flat-square)](#measured-mobile-arm64-benchmarks)
+[![Omalauncher OWL](https://img.shields.io/badge/Omalauncher-OWL%20v29-f59e0b?style=flat-square)](#pixel-art-omalauncher-widget-72-orcaowl)
+[![License: MIT](https://img.shields.io/badge/license-MIT-94a3b8?style=flat-square)](LICENSE)
 
-```text
-Omalauncher Pixel Widget (72-orca.owl)
-  ├── Animated Brand Pixel Mascots (Claude, Codex, Kimi, Antigravity, OpenCode, Cursor, Pi, MiniMax, Grok)
-  ├── Tiered Permission Approval   ──► Safe workspace trust auto-accepted; dangerous tools surface ASK! [ALLOW]/[DENY]
-  ├── Unified DAG Dispatcher       ──► `orca-hub dispatch` (fast <1ms default / LLM planner, Wave 1 -> Wave 2 auto-advance)
-  ├── Cross-Agent Carry            ──► `orca-hub carry <session> --to <agent>` (Magpie carry_convert native JSONL)
-  └── Live Session HUD (<90ms)     ──► Single-fork `tmux list-panes -a` + zero-fork `/proc` + Magpie tuidrive screen FSM
-                                         │
-                                         ▼
-              Magpie-Style Hybrid AgentEnv + Unified `orca-hub mcp`
-  ├── Per-session isolated config homes (CLAUDE_CONFIG_DIR, CODEX_HOME, KIMI_CODE_HOME, ...) + read-only credential symlinks
-  ├── Auto-injected stdio MCP server (`orca-hub mcp`): LayerFS, DAG Board (seen-cursor gate), Arrow Bus, Shared Memory, Fast Tools
-  └── Cross-Agent Shared Memory (`memory/<id>.md` YAML frontmatter + budget-fitted digest injected into `.orca-brief.md`)
-                                         │
-                                         ▼
-                        LayerFS-Arrow Storage Engine
-  ├── Manifests  : Apache Arrow IPC (Feather V2 + ZSTD), zero-copy `pa.memory_map()` reads
-  ├── Blobs      : Append-only ZSTD packfiles (`packs/pack-XXXX.zst`, 1 sequential write/commit)
-  ├── Commits    : Apache Parquet ZSTD columnar ledger (`commits/commits.parquet`)
-  ├── Task Board : Cumora-style DAG + monotonic `seen_cursor` freshness gate (`board/hot.arrowlog` -> `events.parquet`)
-  └── Bus & Tele : LSM hot Arrow IPC stream (`hot.arrowlog`) ──► ZSTD Parquet compaction
+---
+
+## Highlights · 核心特性
+
+- **Unified Multi-Agent Entry (`+ GO` Composer)** — Dispatch a single goal across up to 9 coding agents (`Claude`, `Codex`, `Kimi`, `Antigravity`, `OpenCode`, `Cursor`, `Pi`, `MiniMax`, `Grok`) in parallel isolated LayerFS worktrees, while preserving Orca slash commands (`/plan`, `/boost`, `/grill-me`, `/review`, `/test`, `/handoff`, `/revert`, `/publish`) and local `SKILL.md` directives (`/skill:<name>`).
+- **Orca BYOS + BYOK Subscription Preflight** — Mirrors `stablyai/orca` account readiness: automatically distinguishes active CLI subscriptions (`SUB OK`), environment API keys (`API KEY`), and unsubscribed tools (`NO SUB · LOGIN`). Unsubscribed agents are safely skipped with 1-tap terminal login rather than spawning dead auth panes.
+- **Agent-Spawns-Agent & Proactive Arrow IPC Bus** — Running agents can query subscribed teammates (`orca-hub agents` / `orca_list_agents`), proactively spawn child workers on forked worktrees (`orca-hub worker-start` / `orca_worker_start`), and exchange direct messages, commits, and `--poke` bracketed-paste wakeups over a **16-shard lock-free Arrow IPC bus** (`3,213 posts/s`, `1.23 ms` p50).
+- **Apache Arrow 26 + DataFusion 55 + Delta/Dict-ZSTD Storage** — Zero-copy `mmap` Feather manifests, auto-trained **32 KiB corpus ZSTD dictionary (`ORCADIC1`)**, **64-byte block-aligned delta packfiles (`ORCADLT1`, 26.7× smaller than plain ZSTD on 1% edits)**, **128 MiB bounded ARM64 LRU memory cache** (`0.266 µs/hit`), **Apache DataFusion 55 vectorized SQL**, and **sub-6 ms columnar Trigram + 64-bit Bloom search**.
+- **Real-Time Worktree Trajectory Graph + Live Terminal + Resume Anywhere (`TREE`)** — Live pixel canvas showing branch forks, commits, pulsing uncommitted mutations (`+NF`), 10-line live `TAIL` mirror + on-demand embedded interactive `Terminal`, 1-tap `SWITCH` / `RESUME` / `APPEND` / `REVERT` / `PUB`, and **`WORK` from ANY historical commit or archived session**.
+- **Android 15 Safe Agent Lifecycle GC (`reaper.py`)** — Direct `/proc` phantom-process budgeting (`max_phantom_processes = 32`), lean `exec` swarm launches, auto-checkpoint + atomic archival into `sessions_history/` before reaping idle/done/orphaned sessions.
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart TD
+  UI["Pixel-Art Omalauncher Widget (widgets/72-orca.owl)<br/>9 Animated Brand Mascots · Slash+Skills Composer · Live Worktree Canvas · Embedded Terminal"]
+  ORCA["OrcaOrchestrator + TUIDrive FSM + BYOS Preflight<br/>Single-fork tmux · Zero-fork /proc · agy -i / kimi --yolo / pi --approve · worker-start"]
+  REAP["Android-15 Agent GC Reaper & Session Ledger<br/>Dynamic /proc Budget · Auto-Checkpoint · sessions_history/ Archive · work-from"]
+  ENV["Magpie Hybrid AgentEnv + 23-Tool stdio MCP (orca-hub mcp)<br/>Isolated Config Homes · Read-Only Cred Symlinks · Shared Memory · Cumora DAG Board"]
+
+  subgraph STORAGE["LayerFS-Arrow Storage & Query Plane (Zero FUSE / Zero Docker)"]
+    LFS["ArrowLayerFS (arrow_store.py)<br/>mmap Feather Manifests · 32KiB ZSTD Dict (ORCADIC1) · 64B Block Delta (ORCADLT1) · 3-Way Merge"]
+    CACHE["Bounded ARM64 LRU Cache (cache.py)<br/>32MiB Manifests + 96MiB Blobs · Generation Invalidation · JSONL→Parquet Event History"]
+    BUS["16-Shard Lock-Free Arrow IPC Bus (bus.py)<br/>O_APPEND Shards · ≥512B @blob ZSTD Dedup · Epoch Parquet Compaction · Bracketed-Paste Wake"]
+    SEARCH["DataFusion 55 SQL + Trigram/Bloom Index (search_engine.py)<br/>Rust Vectorized SQL (commits/blobs/bus/telemetry) · mmap Feather Postings + 64-bit Bloom"]
+    TELE["Segmented LSM Telemetry WAL (telemetry.py)<br/>128KiB Rotating Arrow IPC Segments → ZSTD Parquet"]
+  end
+
+  UI --> ORCA
+  ORCA --> REAP
+  ORCA --> ENV
+  ORCA --> LFS
+  ORCA --> BUS
+  ORCA --> SEARCH
+  ORCA --> TELE
+  LFS --> CACHE
+  ENV --> STORAGE
 ```
 
-## Measured Performance (Android 15 · Arch Linux ARM64 proot · PyArrow 26.0.1)
+---
 
-Run `python3 benchmarks/bench_arrow_vs_sqlite.py` to reproduce on your device:
+## Measured Mobile ARM64 Benchmarks
 
-| Workload | Naive SQLite + Loose Blobs | Orca × LayerFS-Arrow | Improvement |
-| --- | --- | --- | --- |
-| Write 2,000-file checkpoint + blobs | 3,192.51 ms (2,235 KiB) | **11.36 ms** (163.2 KiB) | **281.0× faster · 13.7× smaller** |
-| Open 2,000-file manifest (`mmap`) | — | **0.70 ms** | Zero-copy Arrow IPC |
-| 10,000-row session telemetry write | 15.58 ms (344 KiB) | **7.96 ms** (54.7 KiB) | **2.0× faster · 6.3× smaller** |
-| Full multi-session HUD poll | — | **~70–90 ms** | 1 `tmux` fork + direct `/proc` |
+All numbers below were measured directly on **Android 15 proot (`Linux 6.6.118 aarch64`, 8 cores, Python 3.14.10, PyArrow 26.0.1, Apache DataFusion 55.0.0, Zstandard 0.25.0)**. Every benchmark is reproducible via `benchmarks/`.
 
-## Quick Start
+| Subsystem / Workload | Baseline | Orca × LayerFS-Arrow v0.6 | Speedup / Savings | Script |
+| --- | --- | --- | --- | --- |
+| **2,000-file checkpoint + packfile write** | `3,192.51 ms` (`2,235 KiB` SQLite+loose) | **`11.36 ms`** (`163.2 KiB`) | **281.0× faster · 13.7× smaller** | [`bench_arrow_vs_sqlite.py`](benchmarks/bench_arrow_vs_sqlite.py) |
+| **1% code edit blob storage (40 KiB `.py`)** | `10,058 B` (plain ZSTD) | **`377 B`** (`ORCADLT1` delta, `0.018 ms` decode) | **26.7× smaller (96.25% saved)** | [`bench_delta_pack.py`](benchmarks/bench_delta_pack.py) |
+| **Corpus ZSTD dictionary (32 KiB, 13 `.py`)** | `49,607 B` (ZSTD L6, no dict) | **`43,583 B`** (`5.02×` ratio, `37 ms` train) | **+12.1% extra compression** | [`bench_zstd_dictionary.py`](benchmarks/bench_zstd_dictionary.py) |
+| **10-process concurrent Arrow Message Bus** | `568.8 posts/s` (`p50=12.3 ms`, `p95=49.4 ms`) | **`3,213.6 posts/s`** (peak `3,633.5`, `p50=1.23 ms`, `p95=3.67 ms`) | **5.65× throughput · 10×–13.5× lower latency** | [`bench_bus_10_agents.py`](benchmarks/bench_bus_10_agents.py) |
+| **100k-row LSM WAL telemetry write** | `83,802 rows/s` (whole-file rewrite) | **`201,054 rows/s`** (`0.18 ms` p50, `0.647×` write amp) | **2.4× faster · sub-1× flash wear** | [`bench_lsm_wal.py`](benchmarks/bench_lsm_wal.py) |
+| **Bounded LRU cache hit vs ZSTD/Feather** | `39.6 µs` ZSTD decode / `3,016 µs` manifest | **`0.266 µs/op`** (`OrderedDict` LRU hit) | **149× – 11,300× faster** | [`r1-memory-cache.md`](research/r1-memory-cache.md) |
+| **Columnar Trigram + 64-bit Bloom search** | Full disk/Python scan | **`5.74 ms`** (mmap Arrow Feather postings) | **Sub-6 ms code + bus search** | [`bench_trigram_index.py`](benchmarks/bench_trigram_index.py) |
+| **Apache DataFusion 55 vectorized SQL** | Python row scan | **`21.45 ms`** (Rust SQL over Parquet + Arrow) | **Full SQL analytics on phone** | [`bench_datafusion_sql.py`](benchmarks/bench_datafusion_sql.py) |
+| **Cross-agent context payload dedup** | `68,180 B` raw repeated bus bodies | **`43,349 B`** (≥512 B `@blob:` ZSTD dedup) | **36.4%+ payload savings** | [`bench_context_dedup.py`](benchmarks/bench_context_dedup.py) |
+
+---
+
+## StepFun-5 Multi-Agent Research Archive (`research/`)
+
+The v0.4–v0.6 algorithms were empirically researched and benchmarked directly on this ARM64 device by parallel `pi` (StepFun Step 5) agent teams across isolated LayerFS worktrees. All raw measurements and design reports are preserved in [`research/`](research/):
+
+| Report / Dataset | Focus | Key Takeaway |
+| --- | --- | --- |
+| [`stepfun5-arrow-datafusion-synthesis.md`](research/stepfun5-arrow-datafusion-synthesis.md) | Master v0.4 synthesis (Tracks 01–10) | End-to-end compression, sharded IPC, WAL & DataFusion 55 decisions |
+| [`stepfun5-cache-gc-resume-synthesis.md`](research/stepfun5-cache-gc-resume-synthesis.md) | Master v0.5 synthesis (R1–R4) | Bounded LRU cache, Android-15 GC reaper & coder `work-from` continuity |
+| [`track-01-fastcdc-results.json`](research/track-01-fastcdc-results.json) | FastCDC rolling chunking vs delta | 99.92% edit savings, but pure-Python CDC is ~1.46s → block delta wins 250× in speed |
+| [`track-02-zstd-dict.md`](research/track-02-zstd-dict.md) | 32 KiB ZSTD dict vs Arrow DictArray | Keep trained ZSTD dict for blobs (+12.1%); skip line-level Arrow DictArray |
+| [`track-03-delta-pack-results.json`](research/track-03-delta-pack-results.json) | 64B block-aligned delta packfile | 96.25% savings on 1% edits (377 B vs 10,058 B), 0.018 ms decode |
+| [`track-04-ipc-bus.md`](research/track-04-ipc-bus.md) + [JSON](research/track-04-benchmark.json) | 10-process concurrent Arrow IPC bus | Identified global flock + `recent.json` rewrite stall → 16-shard `O_APPEND` fix (5.65×) |
+| [`track-05-lsm-wal-results.json`](research/track-05-lsm-wal-results.json) | Segmented LSM WAL + group commit | 201k rows/s, 0.18 ms p50, 0.647× flash write amplification |
+| [`track-08-cow-materialize-results.json`](research/track-08-cow-materialize-results.json) | Android 15 proot reflink/hardlink/stat | Confirmed reflink unsupported on proot; mmap manifest opens in 0.343 ms |
+| [`track-09-context-dedup.md`](research/track-09-context-dedup.md) | Cross-agent message & context dedup | Lossless chunk/blob dedup saves 36.4%+ while keeping canonical audit rows |
+| [`r1-memory-cache.md`](research/r1-memory-cache.md) | Bounded ARM64 LRU memory cache | 128 MiB soft cap, generation invalidation, JSONL→Parquet history ledger |
+| [`r2-agent-reaper.md`](research/r2-agent-reaper.md) | Android-15 Agent GC & `/proc` budget | Safe checkpoint→archive→reap order + dynamic 32 phantom-process admission |
+| [`r3-session-resume.md`](research/r3-session-resume.md) | Unified Session+Cache+Commit Ledger | `history-view` + non-destructive `work-from` commit/session with bus cutoff |
+| [`r4-layerfs-verification.md`](research/r4-layerfs-verification.md) | Full LayerFS verification matrix | Exhaustive I/F/C/P/R/L/B/A/D/X contract implemented in `test_layerfs_full.py` |
+
+---
+
+## Pixel-Art Omalauncher Widget (`widgets/72-orca.owl`)
+
+- **Home Tile (`6x5`)**: Animated pixel Orca whale header + live agent session rows with each brand's custom animated pixel mascot (`Claude`, `Codex`, `Kimi`, `Antigravity`, `OpenCode`, `Cursor`, `Pi`, `MiniMax`, `Grok`) and live `RUN` / `ASK!` / `IDLE` / `DONE` pills.
+- **Full-Screen Control Center (`screen {}`)**:
+  - **`RUN`**: Live multi-line terminal previews, 1-tap `ASK!` `[ALLOW]` / `[DENY]` permission buttons, `ATTACH`, `SAVE`, `PUB`, `CARRY` (cross-agent session conversion), `MSG`, `STOP`.
+  - **`+ GO`**: 3×3 pixel agent selector with Orca BYOS `SUB OK` / `API KEY` / `NO SUB · LOGIN` badges (tapping unsubscribed agents opens their CLI login directly), 2-column LayerFS workspace grid, and a beautified frameless multi-line **Pixel Goal Composer** with 4×2 slash-command palette + expandable local `SKILL.md` drawer.
+  - **`BUS`**: Live 16-shard Apache Arrow IPC message feed with pixel mascots, `@recipient` grid, and `POST` wakeup.
+  - **`TREE`**: Real-time pixel **Worktree Trajectory Canvas** (up to 13 lanes, fork elbows, commit nodes, pulsing `+NF` dirty tips), 1-tap lane switcher with live terminal tail + on-demand embedded interactive `Terminal` (`[ LIVE ]` / `[ TAIL ]`), inline `APPEND PROMPT`, per-commit **`WORK`** & **`REVERT`**, **`LRU CACHE & AGENT GC`** card (`GC REAP` / `CLR CACHE` / `PROCS/32`), and **`SESSION ARCHIVES`** 1-tap resume list.
+
+---
+
+## Quick Install & Usage
 
 ```bash
-# 1. Import a project folder into the Arrow+ZSTD store
-orca-hub init myproj /path/to/repo
-
-# 2. Auto-decompose a single goal across specialized agents + shared Arrow bus
-orca-hub dispatch --goal "实现后端API、补充单元测试以及更新文档" --agents claude,codex,kimi --project myproj
-
-# Or fan-out the same task to multiple agents in parallel
-orca-hub fanout --agents claude,codex,kimi,agy --project myproj --task "Review and optimize the parser"
-
-# 3. Inter-agent Apache Arrow IPC Message Bus
-orca-hub say "Core API contract ready"                  # broadcast to squad
-orca-hub dm codex "Please run integration tests"        # direct message (wakes idle agent)
-orca-hub handoff codex "Auth module complete"           # auto-checkpoint LayerFS + send commit ID
-orca-hub inbox                                          # read incoming messages
-
-# 4. Inspect live sessions, bus & LayerFS stats
-orca-hub hud
-orca-hub status
-
-# 5. Checkpoint, diff, publish (3-way conflict checked), or rewind
-orca-hub checkpoint myproj claude-a1b2 -m "finished refactor"
-orca-hub publish myproj claude-a1b2
-orca-hub rewind myproj claude-a1b2 <commit-id>
+git clone https://github.com/Mola-maker/orca-layerfs.git ~/orca-layerfs
+cd ~/orca-layerfs
+./install.sh
 ```
 
-## Pixel-Art Omalauncher Widget
+### Core CLI Commands
 
-Copy `widgets/72-orca.owl` into `~/.config/omalauncher/widgets/72-orca.owl`:
-- **Home Tile**: Animated pixel Orca header + live session rows with each agent's own animated brand pixel mascot (`RUN` / `ASK!` / `IDLE` / `DONE` / `ERR`). Tap any session to `tmux attach` immediately.
-- **Unified Control Center (`screen {}`)**:
-  - `SESSIONS`: Live multi-line terminal output preview, `ATTACH`, `SAVE` (Arrow checkpoint), `PUB` (3-way merge to `main`), `MSG` (send prompt or `^C`), `STOP`.
-  - `+ LAUNCH`: Multi-select any combination of the 9 installed coding agents in a 3×3 pixel mascot grid, pick a LayerFS project, and fan out all selected agents in parallel.
-  - `LAYERFS`: Columnar Arrow/Parquet/ZSTD dedup telemetry, branch list, and directory import.
+```bash
+# 1. Check BYOS subscription / API-key readiness across all 9 agents
+orca-hub agents
+
+# 2. Import a repository into the Arrow + ZSTD-Dict/Delta store
+orca-hub init myproj /path/to/repo
+
+# 3. Auto-decompose a goal (preserves /plan, /boost, /skill:<name>, auto-skips unsubscribed agents)
+orca-hub dispatch --goal "/boost /skill:code-review optimize storage" --agents auto --project myproj
+
+# 4. Agent-spawns-agent worker orchestration (auto-forks worktree + parent DM callback)
+orca-hub worker-start --agent auto --project myproj --spec "Audit bus compaction edge cases"
+
+# 5. Proactive inter-agent Arrow Bus messaging & LayerFS handoff
+orca-hub say "API contract ready" --poke
+orca-hub dm kimi "Please verify HUD layout" --poke
+orca-hub handoff pi "Auth refactor complete" --poke
+orca-hub inbox
+
+# 6. Coder self-service history inspection & resume from ANY commit or archived session
+orca-hub history-view --project myproj
+orca-hub work-from myproj <commit-prefix-or-archive-id> --agent pi --task "Explore alternate fix"
+
+# 7. LayerFS checkpoint, 3-way merge publish, smart revert & cache/GC controls
+orca-hub checkpoint myproj dev-branch -m "milestone"
+orca-hub publish myproj dev-branch          # 3-way conflict-checked merge to main
+orca-hub revert myproj dev-branch           # discard dirty edits, or step back 1 commit
+orca-hub cache stats                        # LRU hit rate, resident RAM & event ledger
+orca-hub reap --dry-run                     # Android-15-safe agent GC + /proc budget
+
+# 8. Apache DataFusion 55 SQL & sub-6ms Arrow Trigram/Bloom Search
+orca-hub index --project myproj
+orca-hub search "ArrowMessageBus"
+orca-hub sql "SELECT branch, COUNT(*) AS commits, SUM(added) AS added FROM commits GROUP BY branch"
+```
+
+### Unified 23-Tool MCP Server (`orca-hub mcp`)
+
+Automatically injected into each isolated agent session's config directory without touching user credentials:
+- **LayerFS**: `layerfs_status`, `layerfs_diff`, `layerfs_checkpoint`, `layerfs_publish`, `layerfs_cache_stats`
+- **Orchestration & BYOS**: `orca_list_agents`, `orca_worker_start`, `orca_reap`, `orca_history_view`, `orca_work_from`
+- **DAG Board (Cumora freshness gate)**: `orca_board_status`, `orca_board_claim`, `orca_board_complete`, `orca_board_add_task`
+- **Arrow Message Bus**: `orca_bus_say`, `orca_bus_dm`, `orca_bus_handoff`, `orca_bus_inbox`
+- **Shared Memory & Search**: `memory_search`, `memory_save`, `fast_batch_search`, `fast_run_checks`, `datafusion_sql`, `fast_trigram_search`
+
+---
+
+## Verification & Testing
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+All **23 / 23 tests** (`tests/test_engine.py` + `tests/test_layerfs_full.py`) pass in `<1s`, covering:
+- LayerFS `init` (binary/empty/executable modes, dedup, `SKIP_NAMES`, symlinks, store reload)
+- `fork` (from branch & arbitrary mid-branch commit prefix) & incremental `materialize`
+- 32 KiB trained ZSTD dictionary (`ORCADIC1`) + 64-byte block delta (`ORCADLT1`) round-trip
+- 3-way merge (`publish` clean, auto-checkpoint, conflict refusal, `--force`, main guard)
+- `rewind` & smart `revert` (dirty discard + parent step-back + root guard)
+- Bounded LRU memory cache (recency eviction, generation invalidation, Parquet history compaction, `clear`)
+- 16-shard lock-free Arrow IPC bus (`@blob:` dedup, `until_ts_ms` cutoff, epoch compaction)
+- Agent GC reaper, `/proc` phantom budget, `history_view`, `work_from`, BYOS subscription preflight, `worker_start`
+- Apache DataFusion 55 SQL & mmap Arrow Feather Trigram/Bloom search
