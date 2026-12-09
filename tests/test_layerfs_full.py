@@ -325,6 +325,40 @@ class TestLayerFSFullMatrix(unittest.TestCase):
             self.assertEqual(q["rows"][0]["project"], "proj")
             self.assertEqual(q["rows"][0]["n"], 1)
 
+    # 8. Orca BYOS Subscription Preflight Gate + Agent-Spawns-Agent (`worker_start`) + Sibling Bus Wakeup
+    def test_08_byos_subscription_gate_and_worker_start(self) -> None:
+        orca = OrcaOrchestrator(home=self.home)
+        orca.store.init_project("proj", self.repo)
+
+        # Unsubscribed agent (mocked auth=False) -> rejected cleanly with failed_stage='subscription_required'
+        fake_agents = [
+            {"key": "claude", "label": "Claude", "bin": "claude", "color": "#D97757", "installed": True, "auth": False, "auth_kind": "none", "auth_source": "", "login_cmd": "claude login", "ready": False, "path": "/bin/claude"},
+            {"key": "pi", "label": "Pi", "bin": "pi", "color": "#F59E0B", "installed": True, "auth": True, "auth_kind": "subscription", "auth_source": "~/.pi/agent/auth.json", "login_cmd": "pi auth login", "ready": True, "path": "/bin/pi"},
+            {"key": "kimi", "label": "Kimi", "bin": "kimi", "color": "#38BDF8", "installed": True, "auth": True, "auth_kind": "subscription", "auth_source": "~/.kimi-code/oauth", "login_cmd": "kimi login", "ready": True, "path": "/bin/kimi"},
+        ]
+        with mock.patch.object(orca, "installed_agents", return_value=fake_agents):
+            blocked = orca.spawn("claude", project="proj", task="hi")
+            self.assertFalse(blocked["ok"])
+            self.assertEqual(blocked["failed_stage"], "subscription_required")
+            self.assertEqual(blocked["login_cmd"], "claude login")
+            self.assertIn("pi", blocked["subscribed_alternatives"])
+
+            # dispatch("claude,pi") automatically skips unsubscribed claude & plans only pi
+            disp = orca.dispatch("Check files", agents=["claude", "pi"], project="proj", plan_only=True)
+            self.assertTrue(disp["ok"])
+            self.assertEqual(len(disp["tasks"]), 1)
+            self.assertEqual(disp["tasks"][0]["agent"], "pi")
+            self.assertEqual(disp["skipped_unsubscribed"][0]["agent"], "claude")
+
+            # worker_start(agent="auto") from parent pi picks subscribed peer kimi!
+            with mock.patch.object(orca, "spawn", return_value={"ok": True, "session": "orca-child-kimi", "workspace": str(self.repo)}) as m_sp:
+                with mock.patch.dict(os.environ, {"ORCA_AGENT": "pi", "ORCA_SESSION": "orca-parent-pi"}):
+                    ws_res = orca.worker_start(spec="Audit bus.py", agent="auto", project="proj", from_branch="main")
+            self.assertTrue(ws_res["ok"])
+            self.assertEqual(ws_res["agent"], "kimi")
+            self.assertEqual(ws_res["parent"], "orca-parent-pi")
+            m_sp.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

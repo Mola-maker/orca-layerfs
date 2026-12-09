@@ -248,21 +248,71 @@ class OrcaOrchestrator:
         _atomic_write_bytes(self.sessions_meta_path, json.dumps(meta, indent=2).encode("utf-8"))
 
     def installed_agents(self) -> list[dict[str, Any]]:
-        from .agentenv import has_agent_auth
+        from .agentenv import inspect_agent_auth
 
         out = []
         for spec in AGENT_SPECS:
             path = shutil.which(spec["bin"])
+            auth_info = inspect_agent_auth(spec["key"]) if path is not None else {
+                "authenticated": False,
+                "auth_kind": "none",
+                "source": "",
+                "login_cmd": f"{spec['bin']} login",
+            }
+            ready = bool(path is not None and auth_info["authenticated"])
             out.append({
                 "key": spec["key"],
                 "label": spec["label"],
                 "bin": spec["bin"],
                 "color": spec["color"],
                 "installed": path is not None,
-                "auth": has_agent_auth(spec["key"]) if path is not None else False,
+                "auth": bool(auth_info["authenticated"]),
+                "auth_kind": auth_info["auth_kind"],
+                "auth_source": auth_info["source"],
+                "login_cmd": auth_info["login_cmd"],
+                "ready": ready,
                 "path": path or "",
             })
         return out
+
+    def subscribed_agents(self) -> list[str]:
+        """Return installed agents with active BYOS subscription or BYOK API key."""
+        pref_order = ["pi", "kimi", "grok", "mcode", "agy", "claude", "codex", "opencode", "cursor-agent"]
+        ready_set = {a["key"] for a in self.installed_agents() if a["ready"]}
+        ordered = [k for k in pref_order if k in ready_set]
+        for k in ready_set:
+            if k not in ordered:
+                ordered.append(k)
+        return ordered
+
+    def preflight_agent(self, agent: str, allow_unauth: bool = False) -> dict[str, Any] | None:
+        """Orca BYOS readiness gate: reject unsubscribed/missing agents with clear login & fallback guidance."""
+        ag = agent.strip().lower()
+        if ag in ("shell", "bash", "sh", ""):
+            return None
+        info = next((a for a in self.installed_agents() if a["key"] == ag), None)
+        if not info:
+            return None
+        alts = self.subscribed_agents()
+        if not info["installed"]:
+            return {
+                "ok": False,
+                "failed_stage": "cli_not_installed",
+                "agent": ag,
+                "error": f"Agent CLI '{info['bin']}' is not installed on PATH.",
+                "subscribed_alternatives": alts,
+            }
+        if not info["auth"] and not allow_unauth:
+            return {
+                "ok": False,
+                "failed_stage": "subscription_required",
+                "agent": ag,
+                "auth_kind": info["auth_kind"],
+                "login_cmd": info["login_cmd"],
+                "error": f"Agent '{ag}' has no active subscription or API key. Run `{info['login_cmd']}` or pick a subscribed agent.",
+                "subscribed_alternatives": alts,
+            }
+        return None
 
     def _capture_tail(self, pane_id: str, lines: int = 8) -> list[str]:
         try:
@@ -460,12 +510,16 @@ class OrcaOrchestrator:
         resume_cmd: str = "",
         session_override: str = "",
         lean: bool = False,
+        allow_unauth: bool = False,
     ) -> dict[str, Any]:
         """Launch a single agent in a hybrid-isolated agentenv + LayerFS branch + tmux session."""
         from .agentenv import prepare_session_env
 
         t0 = time.perf_counter()
         agent = agent.strip().lower()
+        gate = self.preflight_agent(agent, allow_unauth=allow_unauth)
+        if gate is not None:
+            return gate
         short_id = uuid.uuid4().hex[:4]
         workspace = cwd or str(Path.home())
 
@@ -637,6 +691,8 @@ class OrcaOrchestrator:
                 brief_md=brief_md,
                 lean=use_lean,
             )
+            if not res.get("ok"):
+                raise RuntimeError(res.get("error") or f"spawn failed: {res.get('failed_stage', 'unknown')}")
             self.board.mark_running(team_id, entry["task_id"], res["session"], actor=entry["agent"])
             return res
 
@@ -661,6 +717,7 @@ class OrcaOrchestrator:
         cwd: str = "",
         planner: str = "fast",
         plan_only: bool = False,
+        skip_unsubscribed: bool = True,
     ) -> dict[str, Any]:
         """Decompose goal into a DAG Task Board, post squad plan on Arrow Bus, and launch Wave 1 (unless plan_only)."""
         from .dispatcher import build_fast_plan, build_llm_plan, parse_goal_directives
@@ -671,6 +728,9 @@ class OrcaOrchestrator:
             tok = raw_a.strip().lower()
             if not tok:
                 continue
+            if tok == "auto":
+                clean_agents.extend(self.subscribed_agents()[:3])
+                continue
             m = re.fullmatch(r"([a-z0-9_-]+)[*x:](\d+)", tok)
             if m:
                 clean_agents.extend([m.group(1)] * max(1, min(20, int(m.group(2)))))
@@ -680,6 +740,31 @@ class OrcaOrchestrator:
             raise ValueError("at least one agent must be specified")
         if not goal.strip():
             raise ValueError("goal must not be empty")
+
+        # Orca BYOS preflight: skip unsubscribed agents gracefully with login hints instead of dead login panes
+        skipped_unsubscribed: list[dict[str, Any]] = []
+        if skip_unsubscribed:
+            ready_agents: list[str] = []
+            for ag in clean_agents:
+                gate = self.preflight_agent(ag, allow_unauth=False)
+                if gate is not None:
+                    if not any(s["agent"] == ag for s in skipped_unsubscribed):
+                        skipped_unsubscribed.append({
+                            "agent": ag,
+                            "failed_stage": gate["failed_stage"],
+                            "login_cmd": gate.get("login_cmd", ""),
+                        })
+                else:
+                    ready_agents.append(ag)
+            if not ready_agents:
+                return {
+                    "ok": False,
+                    "failed_stage": "subscription_required",
+                    "error": "None of the selected agents have an active subscription or API key.",
+                    "skipped_unsubscribed": skipped_unsubscribed,
+                    "subscribed_alternatives": self.subscribed_agents(),
+                }
+            clean_agents = ready_agents
 
         directives = parse_goal_directives(goal)
         if directives["force_plan_only"]:
@@ -765,8 +850,112 @@ class OrcaOrchestrator:
             "cursor": team_obj["cursor"],
             "tasks": team_obj["tasks"],
             "launched": launched,
+            "skipped_unsubscribed": skipped_unsubscribed,
             "errors": errors,
             "count": len(launched),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    def worker_start(
+        self,
+        spec: str,
+        agent: str = "auto",
+        project: str = "",
+        from_branch: str = "",
+        parent_session: str = "",
+        allow_unauth: bool = False,
+    ) -> dict[str, Any]:
+        """Orca-style agent-spawns-agent worker launcher (`orca orchestration worker-start`).
+
+        Any running agent can proactively launch a subscribed sibling/child worker on a forked
+        LayerFS worktree; the child automatically gets parent-callback instructions to DM/handoff
+        results back over the Arrow Bus with `--poke` wakeup.
+        """
+        t0 = time.perf_counter()
+        caller_sid = parent_session or os.environ.get("ORCA_SESSION", "")
+        caller_agent = os.environ.get("ORCA_AGENT", "") or "coordinator"
+        caller_team = os.environ.get("ORCA_TEAM", "") or f"w-{uuid.uuid4().hex[:4]}"
+        proj = project or os.environ.get("LAYERFS_PROJECT", "")
+        base_br = from_branch or os.environ.get("LAYERFS_BRANCH", "") or "main"
+
+        ag = agent.strip().lower() or "auto"
+        if ag == "auto":
+            subs = self.subscribed_agents()
+            # Prefer a lightweight subscribed peer (avoid spawning recursive agy if already in agy)
+            preferred = [a for a in subs if a != caller_agent and a != "agy"] + [a for a in subs if a != "agy"] + subs
+            if not preferred:
+                return {
+                    "ok": False,
+                    "failed_stage": "subscription_required",
+                    "error": "No subscribed agents available on this device.",
+                    "subscribed_alternatives": [],
+                }
+            ag = preferred[0]
+        else:
+            gate = self.preflight_agent(ag, allow_unauth=allow_unauth)
+            if gate is not None:
+                return gate
+
+        short_id = uuid.uuid4().hex[:4]
+        child_branch = f"w-{ag}-{short_id}" if proj else ""
+        reply_target = caller_sid or caller_agent
+        brief_md = "\n".join([
+            f"# Orca Child Worker Brief ({ag})",
+            f"- Spawned by: `{caller_agent}` (`{caller_sid or 'coordinator'}`)",
+            f"- Team: `{caller_team}` | Project: `{proj or 'local'}` | Branch: `{child_branch or '-'}` (from `{base_br}`)",
+            "",
+            "## Spec",
+            spec.strip(),
+            "",
+            "## Required Callback Protocol",
+            f"1. When done (or if blocked), report back to your parent via:",
+            f"   `orca-hub dm {reply_target} \"<concise findings>\" --poke`",
+            f"2. If you edited files in LayerFS, checkpoint & hand off via:",
+            f"   `orca-hub handoff {reply_target} \"<summary>\" --poke`",
+        ])
+        prompt = (
+            f"[Orca Worker | Parent: {reply_target} | Branch: {proj}/{child_branch}] "
+            f"{spec.strip()} "
+            f"When finished, report back to {reply_target} using `orca-hub dm {reply_target} \"<summary>\" --poke` "
+            f"(or `orca-hub handoff {reply_target} \"<summary>\" --poke` if files changed)."
+        )
+
+        res = self.spawn(
+            agent=ag,
+            project=proj,
+            branch=child_branch,
+            from_branch=base_br,
+            task=prompt,
+            auto_fork=bool(proj),
+            team_id=caller_team,
+            role="WORKER",
+            task_id=f"W-{short_id}",
+            brief_md=brief_md,
+            lean=(ag == "pi"),
+            allow_unauth=allow_unauth,
+        )
+        if not res.get("ok"):
+            return res
+
+        self.bus.post(
+            sender=caller_sid or caller_agent,
+            sender_agent=caller_agent,
+            recipient=res["session"],
+            kind="plan",
+            body=f"Spawned child worker @{ag} ({res['session']}) on {proj}/{child_branch}: {spec.strip()[:140]}",
+            team_id=caller_team,
+            project=proj,
+            branch=child_branch,
+        )
+        return {
+            "ok": True,
+            "parent": reply_target,
+            "team_id": caller_team,
+            "agent": ag,
+            "session": res["session"],
+            "project": proj,
+            "branch": child_branch,
+            "workspace": res["workspace"],
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
@@ -1015,13 +1204,17 @@ class OrcaOrchestrator:
         from_branch: str = "main",
         task: str = "",
         cwd: str = "",
+        skip_unsubscribed: bool = True,
     ) -> dict[str, Any]:
-        """Launch multiple different agents IN PARALLEL, each in its own forked LayerFS branch."""
+        """Launch multiple different subscribed agents IN PARALLEL, each in its own forked LayerFS branch."""
         t0 = time.perf_counter()
         clean_agents: list[str] = []
         for raw_a in agents:
             tok = raw_a.strip().lower()
             if not tok:
+                continue
+            if tok == "auto":
+                clean_agents.extend(self.subscribed_agents()[:3])
                 continue
             m = re.fullmatch(r"([a-z0-9_-]+)[*x:](\d+)", tok)
             if m:
@@ -1030,6 +1223,30 @@ class OrcaOrchestrator:
                 clean_agents.append(tok)
         if not clean_agents:
             raise ValueError("at least one agent must be specified")
+
+        skipped_unsubscribed: list[dict[str, Any]] = []
+        if skip_unsubscribed:
+            ready_agents: list[str] = []
+            for ag in clean_agents:
+                gate = self.preflight_agent(ag, allow_unauth=False)
+                if gate is not None:
+                    if not any(s["agent"] == ag for s in skipped_unsubscribed):
+                        skipped_unsubscribed.append({
+                            "agent": ag,
+                            "failed_stage": gate["failed_stage"],
+                            "login_cmd": gate.get("login_cmd", ""),
+                        })
+                else:
+                    ready_agents.append(ag)
+            if not ready_agents:
+                return {
+                    "ok": False,
+                    "failed_stage": "subscription_required",
+                    "error": "None of the selected agents have an active subscription or API key.",
+                    "skipped_unsubscribed": skipped_unsubscribed,
+                    "subscribed_alternatives": self.subscribed_agents(),
+                }
+            clean_agents = ready_agents
 
         # Parallel fork + materialize + tmux spawn
         results: list[dict[str, Any]] = []
@@ -1051,13 +1268,18 @@ class OrcaOrchestrator:
             for fut in concurrent.futures.as_completed(futs):
                 ag = futs[fut]
                 try:
-                    results.append(fut.result())
+                    r = fut.result()
+                    if r.get("ok"):
+                        results.append(r)
+                    else:
+                        errors.append(r)
                 except Exception as exc:
                     errors.append({"agent": ag, "error": str(exc)})
 
         return {
             "ok": len(errors) == 0,
             "launched": results,
+            "skipped_unsubscribed": skipped_unsubscribed,
             "errors": errors,
             "count": len(results),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),

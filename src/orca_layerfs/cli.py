@@ -36,6 +36,17 @@ def main(argv: list[str] | None = None) -> int:
     p_spawn.add_argument("--from", dest="from_branch", default="main")
     p_spawn.add_argument("--task", default="", help="Initial prompt / task")
     p_spawn.add_argument("--cwd", default="", help="Working directory when not using a LayerFS project")
+    p_spawn.add_argument("--allow-unauth", action="store_true", help="Bypass BYOS subscription preflight check")
+
+    sub.add_parser("agents", help="List all coding agents with BYOS subscription / BYOK API-key readiness")
+
+    p_ws = sub.add_parser("worker-start", help="Orca-style agent-spawns-agent worker launcher with parent callback")
+    p_ws.add_argument("--agent", default="auto", help="Target subscribed agent key or 'auto'")
+    p_ws.add_argument("--spec", required=True, help="Task specification for the child worker")
+    p_ws.add_argument("--project", default="")
+    p_ws.add_argument("--from", dest="from_branch", default="")
+    p_ws.add_argument("--parent", default="", help="Parent session/agent to report back to")
+    p_ws.add_argument("--allow-unauth", action="store_true")
 
     # Parallel multi-agent fanout
     p_fan = sub.add_parser("fanout", help="Launch multiple agents simultaneously with the same task")
@@ -255,6 +266,18 @@ def main(argv: list[str] | None = None) -> int:
                 from_branch=args.from_branch,
                 task=args.task,
                 cwd=args.cwd,
+                allow_unauth=args.allow_unauth,
+            ))
+        elif args.cmd == "agents":
+            _out({"ok": True, "agents": orca.installed_agents(), "subscribed": orca.subscribed_agents()})
+        elif args.cmd == "worker-start":
+            _out(orca.worker_start(
+                spec=args.spec,
+                agent=args.agent,
+                project=args.project,
+                from_branch=args.from_branch,
+                parent_session=args.parent,
+                allow_unauth=args.allow_unauth,
             ))
         elif args.cmd == "fanout":
             _out(orca.fanout(

@@ -245,6 +245,25 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         "description": "Return LayerFS bounded LRU cache hit rate, resident memory, evictions, and recent cache events.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "orca_list_agents",
+        "description": "List all coding agents with BYOS subscription / BYOK API-key readiness and login commands.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "orca_worker_start",
+        "description": "Orca-style worker launch: spawn a subscribed sibling/child agent on a forked LayerFS worktree with automatic parent callback over Arrow Bus.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["spec"],
+            "properties": {
+                "spec": {"type": "string"},
+                "agent": {"type": "string", "description": "Target subscribed agent key (e.g. pi, kimi, grok, mcode, agy) or 'auto'"},
+                "project": {"type": "string"},
+                "from_branch": {"type": "string"},
+            },
+        },
+    },
 ]
 
 
@@ -416,6 +435,16 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return orca.reap(dry_run=bool(args.get("dry_run", False)), reap_all_idle=bool(args.get("reap_all_idle", False)))
     if name == "layerfs_cache_stats":
         return orca.store.cache.stats()
+    if name == "orca_list_agents":
+        return {"ok": True, "agents": orca.installed_agents(), "subscribed": orca.subscribed_agents()}
+    if name == "orca_worker_start":
+        return orca.worker_start(
+            spec=args["spec"],
+            agent=args.get("agent", "auto"),
+            project=args.get("project", env_proj),
+            from_branch=args.get("from_branch", env_branch),
+            parent_session=env_session,
+        )
 
     raise KeyError(f"unknown tool: {name}")
 

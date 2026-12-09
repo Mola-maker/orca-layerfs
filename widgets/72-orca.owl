@@ -943,20 +943,38 @@ widget "orca hub" {
               columns: 3
               gap: 7
               for a in agents key a.key {
-                let isSel = contains(picked, a.key)
+                let isReady = a.auth == true && a.installed == true
+                let isSel = isReady && contains(picked, a.key)
                 Box {
                   padding: [8, 6]
-                  background: isSel ? alpha(accent, 0.18) : alpha(surface, 0.92)
+                  background: isSel ? alpha(accent, 0.18) : alpha(surface, isReady ? 0.92 : 0.6)
                   border: isSel ? 2 : 1
-                  borderColor: isSel ? accent : border
+                  borderColor: isSel ? accent : (isReady ? border : alpha(border, 0.5))
+                  opacity: isReady ? 1 : 0.68
                   radius: 0
-                  onTap: picked = isSel ? picked.filter(x => x != a.key) : picked + [a.key]
+                  onTap: {
+                    if isReady {
+                      picked = isSel ? picked.filter(x => x != a.key) : picked + [a.key]
+                    } else {
+                      lastNotice = "${upper(a.label)}: no subscription — opening `${a.login_cmd ?? a.key}`"
+                      terminal("${a.login_cmd ?? a.key}; exec bash")
+                    }
+                  }
                   Column {
                     gap: 3
                     align: center
                     AgentMascot { agentKey: a.key; status: isSel ? "working" : "idle"; boxSize: 38; phase: hash(a.key) * 6 }
                     Text { text: upper(a.label); font: pixelBold; fontSize: 8; color: isSel ? foreground : muted; align: center; maxLines: 1 }
-                    Text { text: isSel ? "[ ON ]" : (a.auth == true ? (a.active > 0 ? "${a.active} RUN" : "READY") : "NO AUTH"); font: pixel; fontSize: 7; color: isSel ? green : (a.auth == true ? bright_blue : muted); align: center; maxLines: 1 }
+                    Text {
+                      text: isSel ? "[ ON ]"
+                        : (isReady ? (a.active > 0 ? "${a.active} RUN" : (a.auth_kind == "api_key" ? "API KEY" : "SUB OK"))
+                        : "NO SUB · LOGIN")
+                      font: pixel
+                      fontSize: 7
+                      color: isSel ? green : (isReady ? bright_blue : yellow)
+                      align: center
+                      maxLines: 1
+                    }
                   }
                 }
               }

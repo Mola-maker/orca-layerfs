@@ -20,7 +20,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-# Mirror of Magpie's internal/agentenv/agentenv.go for all 9 Omalauncher agents
+# Mirror of Magpie's internal/agentenv/agentenv.go + Orca's BYOS subscription & BYOK API-key contract
 AGENT_ENV_SPECS: dict[str, dict[str, Any]] = {
     "claude": {
         "env_var": "CLAUDE_CONFIG_DIR",
@@ -28,6 +28,8 @@ AGENT_ENV_SPECS: dict[str, dict[str, Any]] = {
         "cred_files": [".credentials.json", "credentials.json", "settings.json"],
         "extra_home_files": ["~/.claude.json"],
         "auth_markers": ["~/.claude/.credentials.json", "~/.claude/credentials.json"],
+        "env_keys": ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+        "login_cmd": "claude login",
         "mcp_file": "settings.json",
         "mcp_format": "claude",
     },
@@ -36,6 +38,8 @@ AGENT_ENV_SPECS: dict[str, dict[str, Any]] = {
         "real_dir": "~/.codex",
         "cred_files": ["auth.json", "credentials.json", "config.toml"],
         "auth_markers": ["~/.codex/auth.json"],
+        "env_keys": ["OPENAI_API_KEY"],
+        "login_cmd": "codex login",
         "mcp_file": "config.toml",
         "mcp_format": "codex_toml",
     },
@@ -53,6 +57,8 @@ AGENT_ENV_SPECS: dict[str, dict[str, Any]] = {
             "experimental-migrations.json",
         ],
         "auth_markers": ["~/.kimi-code/credentials", "~/.kimi-code/oauth"],
+        "env_keys": ["KIMI_API_KEY", "MOONSHOT_API_KEY"],
+        "login_cmd": "kimi login",
         "mcp_file": "mcp.json",
         "mcp_format": "standard_json",
     },
@@ -60,7 +66,9 @@ AGENT_ENV_SPECS: dict[str, dict[str, Any]] = {
         "env_var": "GEMINI_CLI_HOME",
         "real_dir": "~/.gemini",
         "cred_files": ["antigravity-cli", "config", "oauth_creds.json", "google_accounts.json"],
-        "auth_markers": ["~/.gemini/antigravity-cli"],
+        "auth_markers": ["~/.gemini/antigravity-cli", "~/.gemini/oauth_creds.json"],
+        "env_keys": ["GEMINI_API_KEY"],
+        "login_cmd": "agy login",
         "mcp_file": "settings.json",
         "mcp_format": "standard_json",
     },
@@ -69,6 +77,8 @@ AGENT_ENV_SPECS: dict[str, dict[str, Any]] = {
         "real_dir": "~/.config/opencode",
         "cred_files": ["opencode.json", "tui.json", "auth.json"],
         "auth_markers": ["~/.local/share/opencode/auth.json", "~/.config/opencode/auth.json"],
+        "env_keys": ["OPENCODE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
+        "login_cmd": "opencode auth login",
         "mcp_file": "opencode.json",
         "mcp_format": "opencode_json",
     },
@@ -76,7 +86,9 @@ AGENT_ENV_SPECS: dict[str, dict[str, Any]] = {
         "env_var": "CURSOR_CONFIG_DIR",
         "real_dir": "~/.cursor",
         "cred_files": ["auth.json", "cli-config.json", "agent-cli-state.json", "credentials.json"],
-        "auth_markers": ["~/.cursor/auth.json"],
+        "auth_markers": ["~/.cursor/auth.json", "~/.cursor/credentials.json"],
+        "env_keys": ["CURSOR_API_KEY"],
+        "login_cmd": "cursor-agent login",
         "mcp_file": "mcp.json",
         "mcp_format": "standard_json",
     },
@@ -85,6 +97,8 @@ AGENT_ENV_SPECS: dict[str, dict[str, Any]] = {
         "real_dir": "~/.pi/agent",
         "cred_files": ["auth.json", "models.json", "models-store.json", "settings.json", "themes"],
         "auth_markers": ["~/.pi/agent/auth.json", "~/.pi/agent/models.json"],
+        "env_keys": ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"],
+        "login_cmd": "pi auth login",
         "mcp_file": "mcp.json",
         "mcp_format": "standard_json",
     },
@@ -93,6 +107,8 @@ AGENT_ENV_SPECS: dict[str, dict[str, Any]] = {
         "real_dir": "~/.minimax",
         "cred_files": ["auth", "config.yaml", ".config-state.json", "preferences", "v2"],
         "auth_markers": ["~/.minimax/auth", "~/.minimax/config.yaml"],
+        "env_keys": ["MINIMAX_API_KEY"],
+        "login_cmd": "mcode login",
         "mcp_file": "mcp.json",
         "mcp_format": "standard_json",
     },
@@ -101,24 +117,50 @@ AGENT_ENV_SPECS: dict[str, dict[str, Any]] = {
         "real_dir": "~/.grok",
         "cred_files": ["auth.json", "config.toml", "agent_id", "models_cache.json", "settings_cache.json"],
         "auth_markers": ["~/.grok/auth.json"],
+        "env_keys": ["XAI_API_KEY"],
+        "login_cmd": "grok login",
         "mcp_file": "mcp.json",
         "mcp_format": "standard_json",
     },
 }
 
 
-def has_agent_auth(agent_key: str) -> bool:
-    """Check whether this agent has existing login credentials on disk."""
+def inspect_agent_auth(agent_key: str) -> dict[str, Any]:
+    """Orca BYOS + BYOK readiness check: distinguishes native subscription, API key, or unsubscribed."""
     spec = AGENT_ENV_SPECS.get(agent_key)
     if not spec:
-        return False
+        return {"authenticated": False, "auth_kind": "none", "source": "", "login_cmd": ""}
+    login_cmd = spec.get("login_cmd", f"{agent_key} login")
+
+    # 1. Native CLI subscription / OAuth credential files on disk (BYOS)
     for m in spec.get("auth_markers") or []:
         p = Path(m).expanduser()
-        if p.is_file() and p.stat().st_size > 2:
-            return True
-        if p.is_dir() and any(p.iterdir()):
-            return True
-    return False
+        if p.is_file():
+            try:
+                raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+                if len(raw) > 2 and raw not in ("{}", "[]", "null"):
+                    return {"authenticated": True, "auth_kind": "subscription", "source": str(p), "login_cmd": login_cmd}
+            except OSError:
+                continue
+        elif p.is_dir():
+            try:
+                non_empty = [c for c in p.iterdir() if not c.name.endswith(".lock")]
+                if non_empty:
+                    return {"authenticated": True, "auth_kind": "subscription", "source": str(p), "login_cmd": login_cmd}
+            except OSError:
+                continue
+
+    # 2. Bring-Your-Own-Key environment variables (BYOK)
+    for env_k in spec.get("env_keys") or []:
+        if os.environ.get(env_k, "").strip():
+            return {"authenticated": True, "auth_kind": "api_key", "source": f"env:{env_k}", "login_cmd": login_cmd}
+
+    return {"authenticated": False, "auth_kind": "none", "source": "", "login_cmd": login_cmd}
+
+
+def has_agent_auth(agent_key: str) -> bool:
+    """Check whether this agent has an active subscription or BYOK API key."""
+    return bool(inspect_agent_auth(agent_key)["authenticated"])
 
 # All env vars cleared before injecting the target agent's isolated env so sibling
 # agents' inherited variables never bleed across sessions (Magpie #522).

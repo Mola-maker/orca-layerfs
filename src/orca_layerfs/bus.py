@@ -376,7 +376,12 @@ class ArrowMessageBus:
         for s in sessions:
             sid = s["id"]
             ag = s["agent"].lower()
-            if sid.lower() == sender or ag == sender:
+            sbranch = (s.get("branch") or "").lower()
+            msg_branch = (msg.get("branch") or "").lower()
+            # Never echo back to the exact sending session; allow sibling sessions of the same agent (e.g. pi-1 -> pi-2)
+            if sid.lower() == sender:
+                continue
+            if ag == sender and rec != sid.lower() and (not sbranch or sbranch == msg_branch):
                 continue
             if team and s.get("team_id") and s.get("team_id") != team and rec == "all":
                 continue
@@ -384,6 +389,7 @@ class ArrowMessageBus:
                 rec == "all"
                 or rec == sid.lower()
                 or rec == ag
+                or rec == sbranch
                 or rec == f"@{ag}"
                 or rec == f"@{sid.lower()}"
             )
@@ -399,16 +405,17 @@ class ArrowMessageBus:
                 except OSError:
                     pass
 
-            # 2. Live tmux wakeup:
-            #    - If session is idle (or --poke forced): inject message directly so agent wakes up!
+            # 2. Live tmux wakeup via reliable bracketed paste:
+            #    - If session is idle (or --poke forced): paste + submit directly so agent wakes up!
             #    - If session is working: show non-intrusive tmux status banner.
             ref_tag = f" [{msg['branch']}@{msg['commit_id'][:7]}]" if msg.get("commit_id") else ""
             notice = f"[ORCA-BUS {msg['kind'].upper()} from @{msg['sender']}{ref_tag}]: {msg['body']}"
             method = "inbox"
             if poke or s.get("state") == "idle":
                 try:
-                    subprocess.run(["tmux", "send-keys", "-t", sid, "-l", notice], capture_output=True, timeout=1.5)
-                    subprocess.run(["tmux", "send-keys", "-t", sid, "Enter"], capture_output=True, timeout=1.5)
+                    from .tuidrive import send_bracketed_paste
+
+                    send_bracketed_paste(sid, notice, submit=True)
                     method = "tmux-wake"
                 except Exception:
                     method = "inbox"
@@ -419,5 +426,5 @@ class ArrowMessageBus:
                 except Exception:
                     method = "inbox"
 
-            delivered.append({"session": sid, "agent": ag, "method": method})
+            delivered.append({"session": sid, "agent": ag, "branch": sbranch, "method": method})
         return delivered
