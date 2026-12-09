@@ -25,6 +25,8 @@ SAFE_TRUST_PATTERNS = [
     re.compile(r"do you trust the files in this (folder|directory)", re.I),
     re.compile(r"yes,\s*(i trust|proceed)", re.I),
     re.compile(r"trust this (folder|workspace|directory)", re.I),
+    re.compile(r"trust and continue", re.I),
+    re.compile(r"trust is remembered for this project", re.I),
     re.compile(r"press enter to continue", re.I),
 ]
 
@@ -167,9 +169,9 @@ def wait_and_deliver_prompt(session: str, text: str, agent: str = "", timeout_s:
             if r.returncode != 0:
                 return {"ok": False, "error": "session vanished before TUI ready"}
             screen = r.stdout
-            if SAFE_TRUST_RE.search(screen):
+            if any(rx.search(screen) for rx in SAFE_TRUST_PATTERNS):
                 auto_answer_safe_trust(session)
-                time.sleep(0.8)
+                time.sleep(1.0)
                 continue
             if TUI_READY_RE.search(screen):
                 ready = True
@@ -189,7 +191,7 @@ def wait_and_deliver_prompt(session: str, text: str, agent: str = "", timeout_s:
             text=True,
             timeout=1.5,
         )
-        if r2.returncode == 0 and text[:24] in r2.stdout and not WORKING_RE.search(r2.stdout):
+        if r2.returncode == 0 and text[:24] in r2.stdout and not WORKING_INDICATORS.search(r2.stdout):
             subprocess.run(["tmux", "send-keys", "-t", session, "Enter"], capture_output=True, timeout=1.5)
     except Exception:
         pass
