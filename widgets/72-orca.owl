@@ -1,0 +1,930 @@
+widget "orca hub" {
+  page: 4
+  order: 0
+  size: 6x5
+  minSize: 6x4
+  padding: 0
+  background: background
+
+  meta {
+    owl: 27
+    description: "Pixel-art Orca × LayerFS-Arrow multi-agent command center with animated brand mascots"
+    version: "1.0.0"
+    license: "MIT"
+    category: "dev"
+  }
+
+  let pixel = "https://raw.githubusercontent.com/google/fonts/main/ofl/silkscreen/Silkscreen-Regular.ttf"
+  let pixelBold = "https://raw.githubusercontent.com/google/fonts/main/ofl/silkscreen/Silkscreen-Bold.ttf"
+
+  source hud = cmd("orca-hub hud") every 4s json status timeout 10s
+  source modes = android.modes
+
+  state tab = "sessions"
+  state picked = ["claude", "codex", "kimi"] persist
+  state selProject = "" persist
+  state taskDraft = ""
+  state sendTarget = ""
+  state sendDraft = ""
+  state newProjName = ""
+  state newProjDir = "/root"
+  state lastNotice = ""
+
+  let h = hud.out ?? {}
+  let counts = h.counts ?? {}
+  let sessions = h.sessions ?? []
+  let agents = h.agents ?? []
+  let lfs = h.layerfs ?? {}
+  let projects = lfs.projects ?? []
+  let workingCnt = counts.working ?? 0
+  let askCnt = counts.needs_you ?? 0
+  let idleCnt = counts.idle ?? 0
+  let totalCnt = counts.total ?? 0
+  let activeProject = selProject != "" ? selProject : (len(projects) > 0 ? projects[0].name : "")
+
+  // Smooth pixel animation: higher fps when agents are working, battery-saving when idle
+  fps: modes.saver ? 4 : (workingCnt + askCnt > 0 ? 10 : 6)
+
+  // ---- Brand Pixel-Art Mascots (10x10 / 12x8) --------------------------------
+  let orcaArt = [
+    ".....kk.....",
+    "....kkk.....",
+    "..kkkkkkkk..",
+    ".kkwwkkkkkk.",
+    "kkkkkkkkkkkw",
+    "kkwwwwwkkwww",
+    ".wwwwwwww...",
+    "............"
+  ]
+
+  // Claude: Terracotta pixel spark-crab
+  let claudeArt = [
+    "c........c",
+    "cc..cc..cc",
+    ".cccccccc.",
+    ".ccllllcc.",
+    "cclklklkcc",
+    "ccllllllcc",
+    ".cccccccc.",
+    "..c.cc.c..",
+    ".c..cc..c.",
+    ".........."
+  ]
+
+  // Codex: Emerald pixel hexagon bot
+  let codexArt = [
+    "...eeee...",
+    ".eemmmmee.",
+    "eemmmmmmee",
+    "emkmmmmkme",
+    "emmmwwmmme",
+    "emmmwwmmme",
+    "eemmmmmmee",
+    ".eemmmmee.",
+    "...e..e...",
+    ".........."
+  ]
+
+  // Kimi: Cosmic cyan pixel moon-cat
+  let kimiArt = [
+    ".b......b.",
+    ".bb....bb.",
+    ".bbbbbbbb.",
+    "bbssbbssbb",
+    "bbskssksbb",
+    "bbssssssbb",
+    ".bbssssbb.",
+    "..bbbbbb..",
+    "...b..b...",
+    ".........."
+  ]
+
+  // Antigravity: Violet-cyan floating winged crystal orb
+  let agyArt = [
+    "....cc....",
+    "...cwwc...",
+    "v.cvvvvc.v",
+    "vvvkvvkvvv",
+    "vvcvvvvcvv",
+    ".vvccccvv.",
+    "..vvvvvv..",
+    "...vccv...",
+    "....cc....",
+    ".........."
+  ]
+
+  // OpenCode: Matrix green pixel terminal buddy
+  let opencodeArt = [
+    ".gggggggg.",
+    "gddddddddg",
+    "gdgddddgdg",
+    "gddgddgdgg",
+    "gdgddddgdg",
+    "gddddgggdg",
+    "gddddddddg",
+    ".gggggggg.",
+    "..g....g..",
+    ".........."
+  ]
+
+  // Cursor: Silver-blue isometric 3D pixel cube-pointer
+  let cursorArt = [
+    "....ww....",
+    "..wwwwww..",
+    ".wwssssww.",
+    "wssbwwbssw",
+    "wsbbkkbbss",
+    "wsbbbbbbss",
+    ".sbbbbbbw.",
+    "..sbbbbw..",
+    "....bb....",
+    ".........."
+  ]
+
+  // Pi: Warm amber pixel pi-slime bot
+  let piBotArt = [
+    "..........",
+    ".oooooooo.",
+    "ooyyyyyyoo",
+    "oooyyyyooo",
+    "..oykkyo..",
+    "..oyyyyo..",
+    "..oo..oo..",
+    ".oo...oo..",
+    ".o.....o..",
+    ".........."
+  ]
+
+  // MiniMax: Magenta-coral pixel wave-fox
+  let mcodeArt = [
+    "m........m",
+    "mm......mm",
+    "mmm....mmm",
+    "mmppppppmm",
+    "mpkppppkpm",
+    "mppwwwwppm",
+    ".mmppppmm.",
+    "..mmmmmm..",
+    "...m..m...",
+    ".........."
+  ]
+
+  // Grok: Obsidian-gold pixel eclipse ring
+  let grokArt = [
+    "...yyyy...",
+    ".yyddddyy.",
+    "yddddddddy",
+    "ydkddddkdy",
+    "ydddwwdddy",
+    "yddddddddy",
+    ".yyddddyy.",
+    "...yyyy...",
+    "..........",
+    ".........."
+  ]
+
+  // Shell: Classic pixel terminal buddy
+  let shellArt = [
+    ".ssssssss.",
+    "sdddddddds",
+    "sdgdddddds",
+    "sddgddddds",
+    "sdgddggdds",
+    "sdddddddds",
+    ".ssssssss.",
+    "..s....s..",
+    "..........",
+    ".........."
+  ]
+
+  let mascotPal = {
+    k: #111322,
+    w: #f8fafc,
+    c: #d97757,
+    l: #f2a689,
+    e: #10a37f,
+    m: #6ee7b7,
+    b: #38bdf8,
+    s: #94a3b8,
+    v: #8b5cf6,
+    g: #4ade80,
+    d: #161b2e,
+    o: #f59e0b,
+    y: #facc15,
+    p: #f472b6
+  }
+
+  let claudePal = { c: #d97757, l: #f2a689, k: #111322 }
+  let codexPal = { e: #10a37f, m: #6ee7b7, w: #ecfdf5, k: #0b1f1a }
+  let kimiPal = { b: #38bdf8, s: #e0f2fe, k: #0c1929 }
+  let agyPal = { v: #8b5cf6, c: #38bdf8, w: #f5f3ff, k: #140f2d }
+  let opencodePal = { g: #4ade80, d: #0f172a }
+  let cursorPal = { w: #f8fafc, s: #cbd5e1, b: #60a5fa, k: #0f172a }
+  let piPal = { o: #f59e0b, y: #fde68a, k: #1c1406 }
+  let mcodePal = { m: #ec4899, p: #f9a8d4, w: #fff1f2, k: #2a0a1b }
+  let grokPal = { y: #facc15, d: #1e1b2e, w: #fefce8, k: #facc15 }
+  let shellPal = { s: #94a3b8, d: #0f172a, g: #4ade80 }
+  let orcaPal = { k: #1e293b, w: #f8fafc }
+
+  component AgentMascot(agentKey, status = "idle", boxSize = 36, phase = 0) {
+    Canvas {
+      size: boxSize
+      let p = max(floor(boxSize / 12), 2)
+      let art = agentKey == "claude" ? claudeArt
+        : agentKey == "codex" ? codexArt
+        : agentKey == "kimi" ? kimiArt
+        : agentKey == "agy" ? agyArt
+        : agentKey == "opencode" ? opencodeArt
+        : agentKey == "cursor-agent" ? cursorArt
+        : agentKey == "pi" ? piBotArt
+        : agentKey == "mcode" ? mcodeArt
+        : agentKey == "grok" ? grokArt
+        : shellArt
+      let pal = agentKey == "claude" ? claudePal
+        : agentKey == "codex" ? codexPal
+        : agentKey == "kimi" ? kimiPal
+        : agentKey == "agy" ? agyPal
+        : agentKey == "opencode" ? opencodePal
+        : agentKey == "cursor-agent" ? cursorPal
+        : agentKey == "pi" ? piPal
+        : agentKey == "mcode" ? mcodePal
+        : agentKey == "grok" ? grokPal
+        : shellPal
+
+      // State-driven pixel bounce / levitation / jitter
+      let bounce = status == "working" ? round(abs(sin(time * 7 + phase))) * -p
+        : status == "needs_you" ? (floor(time * 5 + phase) % 2 == 0 ? -p : 0)
+        : status == "error" ? 0
+        : (floor(time * 1.6 + phase) % 2) * (p / 2)
+      let shakeX = status == "error" ? (floor(time * 10) % 2 == 0 ? -1 : 1) : 0
+      let ox = floor((width - 10 * p) / 2) + shakeX
+      let oy = floor((height - 10 * p) / 2) + p + bounce
+
+      // Ground pixel shadow
+      rect(ox + p, height - p - 1, 8 * p, p, fill: alpha(black, 0.35))
+
+      sprite(art, ox, oy, p, palette: pal)
+
+      // Animated status badge above mascot
+      if status == "working" {
+        let f = floor(time * 6 + phase) % 3
+        rect(ox + (2 + f * 2) * p, 1, p, p, fill: green)
+        rect(ox + (4 + ((f + 1) % 3) * 2) * p, 1, p, p, fill: cyan)
+      } else if status == "needs_you" {
+        if floor(time * 4 + phase) % 2 == 0 {
+          rect(width - 2 * p - 1, 1, p, 3 * p, fill: yellow)
+          rect(width - 2 * p - 1, 5 * p, p, p, fill: yellow)
+        }
+      } else if status == "error" {
+        rect(width - 2 * p - 1, 1, p * 2, p * 2, fill: red)
+      } else if status == "done" {
+        rect(width - 2 * p - 1, 1, p * 2, p * 2, fill: bright_green)
+      }
+    }
+  }
+
+  component StatusPill(stateName) {
+    Box {
+      width: 44
+      padding: [2, 4]
+      background: alpha(stateName == "working" ? green : stateName == "needs_you" ? yellow : stateName == "error" ? red : stateName == "done" ? cyan : blue, 0.16)
+      border: 1
+      borderColor: alpha(stateName == "working" ? green : stateName == "needs_you" ? yellow : stateName == "error" ? red : stateName == "done" ? cyan : blue, 0.6)
+      radius: 0
+      Text {
+        text: stateName == "working" ? "RUN" : stateName == "needs_you" ? "ASK!" : stateName == "error" ? "ERR" : stateName == "done" ? "DONE" : "IDLE"
+        font: pixelBold
+        fontSize: 8
+        color: stateName == "working" ? green : stateName == "needs_you" ? yellow : stateName == "error" ? red : stateName == "done" ? cyan : bright_blue
+        align: center
+        maxLines: 1
+      }
+    }
+  }
+
+  // ---- HOME SCREEN TILE ------------------------------------------------------
+  Box {
+    fill: true
+    background: background
+
+    Canvas {
+      fill: true
+      for x in range(0, tileWidth ?? 400, 22) {
+        line(x, 0, x, tileHeight ?? 420, stroke: alpha(blue, 0.045), width: 1)
+      }
+      for y in range(0, tileHeight ?? 420, 22) {
+        line(0, y, tileWidth ?? 400, y, stroke: alpha(blue, 0.045), width: 1)
+      }
+    }
+
+    Column {
+      fill: true
+      gap: 8
+      padding: 10
+
+      // Top Header with animated Pixel Orca Whale + Arrow status
+      Row {
+        gap: 8
+        align: center
+        Canvas {
+          width: 38
+          height: 28
+          let p = 3
+          let bob = floor(time * 2.5) % 2
+          sprite(orcaArt, 1, 4 + bob, p, palette: orcaPal)
+          // Animated pixel water spout!
+          let spout = floor(time * 5) % 3
+          if spout == 0 {
+            rect(16, 1, 3, 3, fill: cyan)
+          } else if spout == 1 {
+            rect(13, 0, 3, 3, fill: cyan)
+            rect(19, 0, 3, 3, fill: bright_blue)
+          } else {
+            rect(16, 2, 3, 2, fill: alpha(cyan, 0.6))
+          }
+        }
+        Column {
+          weight: 1
+          gap: 2
+          Text { text: "ORCA // HUB"; font: pixelBold; fontSize: 13; color: foreground; maxLines: 1 }
+          Text { text: "ARROW ${lfs.dedup_pct ?? 0}% · ${lfs.branch_count ?? 0} BR · ${h.hud_ms ?? 0}MS"; font: pixel; fontSize: 7; color: accent; maxLines: 1 }
+        }
+        Box {
+          width: 56
+          padding: [4, 4]
+          background: alpha(green, 0.16)
+          border: 1
+          borderColor: alpha(green, 0.55)
+          radius: 0
+          Text { text: "${workingCnt} RUN"; font: pixelBold; fontSize: 8; color: green; align: center; maxLines: 1 }
+        }
+        if askCnt > 0 {
+          Box {
+            width: 54
+            padding: [4, 4]
+            background: alpha(yellow, 0.2)
+            border: 1
+            borderColor: yellow
+            radius: 0
+            Text { text: "${askCnt} ASK"; font: pixelBold; fontSize: 8; color: yellow; align: center; maxLines: 1 }
+          }
+        }
+      }
+
+      // Main Stage: Live Sessions OR Animated Mascot Dock
+      if len(sessions) > 0 {
+        Column {
+          weight: 1
+          gap: 6
+          for s in sessions.take(3) key s.id {
+            Box {
+              fill: width
+              padding: [6, 8]
+              background: alpha(surface, 0.92)
+              border: 1
+              borderColor: alpha(s.state == "needs_you" ? yellow : s.state == "working" ? green : s.state == "error" ? red : border, 0.75)
+              radius: 0
+              onTap: terminal("tmux attach -t ${sh(s.id)}")
+              Row {
+                gap: 8
+                align: center
+                AgentMascot { agentKey: s.agent; status: s.state; boxSize: 34; phase: hash(s.id) * 6 }
+                Column {
+                  weight: 1
+                  gap: 2
+                  Row {
+                    gap: 6
+                    align: center
+                    Text { text: upper(s.label ?? s.agent); font: pixelBold; fontSize: 10; color: foreground; maxLines: 1 }
+                    Text { text: "${s.project}/${s.branch}"; font: mono; fontSize: 9; color: accent; weight: 1; maxLines: 1 }
+                    StatusPill { stateName: s.state }
+                  }
+                  Row {
+                    gap: 6
+                    align: center
+                    Text { text: s.last_line ?? "ready"; font: mono; fontSize: 9; color: muted; weight: 1; maxLines: 1 }
+                    Text { text: "${s.uptime} · ${s.rss_mb ?? 0}M"; font: pixel; fontSize: 7; color: muted; maxLines: 1 }
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else {
+        Box {
+          fill: width
+          weight: 1
+          padding: 10
+          background: alpha(surface, 0.9)
+          border: 1
+          borderColor: alpha(accent, 0.45)
+          radius: 0
+          onTap: { tab = "launch"; screen() }
+          Column {
+            fill: true
+            gap: 8
+            justify: center
+            Text { text: "AGENT SQUAD READY // ${count(agents, a => a.installed)} INSTALLED"; font: pixelBold; fontSize: 9; color: accent; align: center }
+            Row {
+              fill: width
+              justify: spaceEvenly
+              align: center
+              for a in agents.filter(x => x.installed).take(5) key a.key {
+                Column {
+                  gap: 2
+                  align: center
+                  AgentMascot { agentKey: a.key; status: "idle"; boxSize: 34; phase: hash(a.key) * 6 }
+                  Text { text: a.key == "agy" ? "AGY" : a.key == "cursor-agent" ? "CURSOR" : a.key == "opencode" ? "OPENC" : upper(a.key); font: pixel; fontSize: 7; color: muted; maxLines: 1 }
+                }
+              }
+            }
+            Row {
+              fill: width
+              justify: spaceEvenly
+              align: center
+              for a in agents.filter(x => x.installed).drop(5).take(5) key a.key {
+                Column {
+                  gap: 2
+                  align: center
+                  AgentMascot { agentKey: a.key; status: "idle"; boxSize: 34; phase: hash(a.key) * 6 }
+                  Text { text: a.key == "cursor-agent" ? "CURSOR" : a.key == "mcode" ? "MCODE" : upper(a.key); font: pixel; fontSize: 7; color: muted; maxLines: 1 }
+                }
+              }
+            }
+            Text { text: "TAP TO LAUNCH PARALLEL AGENTS ON LAYERFS"; font: pixel; fontSize: 8; color: foreground; align: center }
+          }
+        }
+      }
+
+      // Unified Bottom Command Bar
+      Row {
+        gap: 6
+        Box {
+          weight: 1
+          padding: [8, 6]
+          background: accent
+          border: 1
+          borderColor: bright_foreground
+          radius: 0
+          onTap: { tab = "launch"; screen() }
+          Text { text: "+ LAUNCH"; font: pixelBold; fontSize: 9; color: background; align: center; maxLines: 1 }
+        }
+        Box {
+          weight: 1
+          padding: [8, 6]
+          background: alpha(surface, 0.95)
+          border: 1
+          borderColor: alpha(border, 0.9)
+          radius: 0
+          onTap: { tab = "sessions"; screen() }
+          Text { text: "SESSIONS (${totalCnt})"; font: pixelBold; fontSize: 9; color: foreground; align: center; maxLines: 1 }
+        }
+        Box {
+          weight: 1
+          padding: [8, 6]
+          background: alpha(surface, 0.95)
+          border: 1
+          borderColor: alpha(border, 0.9)
+          radius: 0
+          onTap: { tab = "layerfs"; screen() }
+          Text { text: "LAYERFS (${lfs.project_count ?? 0})"; font: pixelBold; fontSize: 9; color: bright_blue; align: center; maxLines: 1 }
+        }
+      }
+    }
+  }
+
+  // ---- FULL-SCREEN UNIFIED CONTROL CENTER ------------------------------------
+  screen {
+    title: "orca // agent hub"
+
+    Box {
+      fill: true
+      background: background
+
+      Canvas {
+        fill: true
+        for x in range(0, screenWidth ?? 400, 24) {
+          line(x, 0, x, screenHeight ?? 800, stroke: alpha(blue, 0.045), width: 1)
+        }
+        for y in range(0, screenHeight ?? 800, 24) {
+          line(0, y, screenWidth ?? 400, y, stroke: alpha(blue, 0.045), width: 1)
+        }
+      }
+
+      Column {
+        fill: true
+        gap: 10
+        padding: [12, 12, 18, 12]
+
+        // Tab Switcher Bar
+        Row {
+          gap: 6
+          Box {
+            weight: 1
+            padding: [9, 4]
+            background: tab == "sessions" ? accent : alpha(surface, 0.92)
+            border: 1
+            borderColor: tab == "sessions" ? bright_foreground : border
+            radius: 0
+            onTap: tab = "sessions"
+            Text { text: "SESSIONS (${totalCnt})"; font: pixelBold; fontSize: 8; color: tab == "sessions" ? background : foreground; align: center; maxLines: 1 }
+          }
+          Box {
+            weight: 1
+            padding: [9, 4]
+            background: tab == "launch" ? accent : alpha(surface, 0.92)
+            border: 1
+            borderColor: tab == "launch" ? bright_foreground : border
+            radius: 0
+            onTap: tab = "launch"
+            Text { text: "+ LAUNCH"; font: pixelBold; fontSize: 8; color: tab == "launch" ? background : foreground; align: center; maxLines: 1 }
+          }
+          Box {
+            weight: 1
+            padding: [9, 4]
+            background: tab == "layerfs" ? accent : alpha(surface, 0.92)
+            border: 1
+            borderColor: tab == "layerfs" ? bright_foreground : border
+            radius: 0
+            onTap: tab = "layerfs"
+            Text { text: "LAYERFS"; font: pixelBold; fontSize: 8; color: tab == "layerfs" ? background : foreground; align: center; maxLines: 1 }
+          }
+        }
+
+        if lastNotice != "" {
+          Box {
+            fill: width
+            padding: [6, 10]
+            background: alpha(green, 0.14)
+            border: 1
+            borderColor: alpha(green, 0.6)
+            radius: 0
+            Row {
+              align: center
+              Text { text: lastNotice; font: mono; fontSize: 10; color: green; weight: 1; maxLines: 2 }
+              Text { text: "X"; font: pixelBold; fontSize: 10; color: muted; onTap: lastNotice = "" }
+            }
+          }
+        }
+
+        // Scrollable Tab Body
+        Column {
+          fill: width
+          weight: 1
+          scroll: true
+          onPull: refresh()
+          gap: 12
+
+          // ==================== TAB 1: SESSIONS ====================
+          if tab == "sessions" {
+            Row {
+              gap: 8
+              Box {
+                weight: 1; padding: [8, 6]; background: alpha(surface, 0.9); border: 1; borderColor: alpha(green, 0.5); radius: 0
+                Column { gap: 2; Text { text: "${workingCnt}"; font: pixelBold; fontSize: 18; color: green; align: center }; Text { text: "WORKING"; font: pixel; fontSize: 8; color: muted; align: center } }
+              }
+              Box {
+                weight: 1; padding: [8, 6]; background: alpha(surface, 0.9); border: 1; borderColor: alpha(yellow, 0.5); radius: 0
+                Column { gap: 2; Text { text: "${askCnt}"; font: pixelBold; fontSize: 18; color: yellow; align: center }; Text { text: "NEEDS YOU"; font: pixel; fontSize: 8; color: muted; align: center } }
+              }
+              Box {
+                weight: 1; padding: [8, 6]; background: alpha(surface, 0.9); border: 1; borderColor: alpha(blue, 0.5); radius: 0
+                Column { gap: 2; Text { text: "${idleCnt}"; font: pixelBold; fontSize: 18; color: bright_blue; align: center }; Text { text: "IDLE"; font: pixel; fontSize: 8; color: muted; align: center } }
+              }
+            }
+
+            if len(sessions) == 0 {
+              Box {
+                fill: width
+                padding: 20
+                background: alpha(surface, 0.9)
+                border: 1
+                borderColor: border
+                radius: 0
+                Column {
+                  gap: 10
+                  align: center
+                  Text { text: "NO ACTIVE TERMINAL SESSIONS"; font: pixelBold; fontSize: 11; color: muted; align: center }
+                  Button { text: "launch parallel agents"; color: accent; onTap: tab = "launch" }
+                }
+              }
+            } else {
+              for s in sessions key s.id {
+                Box {
+                  fill: width
+                  padding: 12
+                  background: alpha(surface, 0.94)
+                  border: 1
+                  borderColor: alpha(s.state == "needs_you" ? yellow : s.state == "working" ? green : s.state == "error" ? red : border, 0.85)
+                  radius: 0
+                  Column {
+                    gap: 8
+                    Row {
+                      gap: 10
+                      align: center
+                      AgentMascot { agentKey: s.agent; status: s.state; boxSize: 44; phase: hash(s.id) * 6 }
+                      Column {
+                        weight: 1
+                        gap: 3
+                        Row {
+                          gap: 6
+                          align: center
+                          Text { text: upper(s.label ?? s.agent); font: pixelBold; fontSize: 12; color: foreground; weight: 1; maxLines: 1 }
+                          StatusPill { stateName: s.state }
+                        }
+                        Text { text: "${s.project} // ${s.branch}  (${s.uptime} · ${s.rss_mb ?? 0} MB)"; font: mono; fontSize: 10; color: accent; maxLines: 1 }
+                        Text { text: "session: ${s.id}"; font: mono; fontSize: 9; color: muted; maxLines: 1 }
+                      }
+                    }
+
+                    // Live terminal preview box
+                    Box {
+                      fill: width
+                      padding: 8
+                      background: alpha(background, 0.85)
+                      border: 1
+                      borderColor: alpha(border, 0.6)
+                      radius: 0
+                      Column {
+                        gap: 2
+                        for ln in (s.preview ?? [s.last_line ?? ""]) {
+                          Text { text: ln; font: mono; fontSize: 9; color: foreground; maxLines: 1 }
+                        }
+                      }
+                    }
+
+                    // Quick Action Row
+                    Row {
+                      gap: 6
+                      Box {
+                        weight: 1; padding: [7, 4]; background: accent; radius: 0
+                        onTap: terminal("tmux attach -t ${sh(s.id)}")
+                        Text { text: "ATTACH"; font: pixelBold; fontSize: 8; color: background; align: center }
+                      }
+                      Box {
+                        weight: 1; padding: [7, 4]; background: alpha(blue, 0.18); border: 1; borderColor: alpha(blue, 0.55); radius: 0
+                        onTap: { run("orca-hub checkpoint-session ${sh(s.id)}"); lastNotice = "Checkpointed ${s.project}/${s.branch}"; refresh() }
+                        Text { text: "SAVE"; font: pixelBold; fontSize: 8; color: bright_blue; align: center }
+                      }
+                      Box {
+                        weight: 1; padding: [7, 4]; background: alpha(green, 0.18); border: 1; borderColor: alpha(green, 0.55); radius: 0
+                        onTap: { run("orca-hub publish-session ${sh(s.id)}"); lastNotice = "Published ${s.branch} -> main"; refresh() }
+                        Text { text: "PUB"; font: pixelBold; fontSize: 8; color: green; align: center }
+                      }
+                      Box {
+                        weight: 1; padding: [7, 4]; background: alpha(purple, 0.18); border: 1; borderColor: alpha(purple, 0.55); radius: 0
+                        onTap: sendTarget = s.id
+                        Text { text: "MSG"; font: pixelBold; fontSize: 8; color: bright_magenta; align: center }
+                      }
+                      Box {
+                        weight: 1; padding: [7, 4]; background: alpha(red, 0.18); border: 1; borderColor: alpha(red, 0.55); radius: 0
+                        onTap: { run("orca-hub stop ${sh(s.id)}"); lastNotice = "Stopped ${s.id}"; refresh() }
+                        Text { text: "STOP"; font: pixelBold; fontSize: 8; color: red; align: center }
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Inline quick send box when a session is targeted
+              if sendTarget != "" {
+                Box {
+                  fill: width
+                  padding: 10
+                  background: alpha(surface, 0.96)
+                  border: 1
+                  borderColor: accent
+                  radius: 0
+                  Column {
+                    gap: 8
+                    Row {
+                      align: center
+                      Text { text: "SEND TO ${sendTarget}"; font: pixelBold; fontSize: 9; color: accent; weight: 1; maxLines: 1 }
+                      Text { text: "CLOSE"; font: pixel; fontSize: 8; color: muted; onTap: sendTarget = "" }
+                    }
+                    Row {
+                      gap: 6
+                      align: center
+                      Input {
+                        text: sendDraft
+                        placeholder: "command or prompt (or ^C)"
+                        onChange: sendDraft = value
+                        onSubmit: { run("orca-hub send ${sh(sendTarget)} ${sh(value)}"); sendDraft = ""; lastNotice = "Sent to ${sendTarget}"; refresh() }
+                        weight: 1
+                      }
+                      Button {
+                        text: "send"
+                        color: accent
+                        onTap: { run("orca-hub send ${sh(sendTarget)} ${sh(sendDraft)}"); sendDraft = ""; lastNotice = "Sent to ${sendTarget}"; refresh() }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // ==================== TAB 2: PARALLEL LAUNCH ====================
+          else if tab == "launch" {
+            Text { text: "1. SELECT AGENTS (MULTI-SELECT)"; font: pixelBold; fontSize: 10; color: accent }
+
+            Grid {
+              columns: 3
+              gap: 8
+              for a in agents key a.key {
+                let isSel = contains(picked, a.key)
+                Box {
+                  padding: [8, 6]
+                  background: isSel ? alpha(accent, 0.2) : alpha(surface, 0.9)
+                  border: isSel ? 2 : 1
+                  borderColor: isSel ? accent : border
+                  radius: 0
+                  onTap: picked = isSel ? picked.filter(x => x != a.key) : picked + [a.key]
+                  Column {
+                    gap: 4
+                    align: center
+                    AgentMascot { agentKey: a.key; status: isSel ? "working" : "idle"; boxSize: 40; phase: hash(a.key) * 6 }
+                    Text { text: upper(a.label); font: pixelBold; fontSize: 8; color: isSel ? foreground : muted; align: center; maxLines: 1 }
+                    Text { text: isSel ? "[ ON ]" : (a.active > 0 ? "${a.active} RUN" : "READY"); font: pixel; fontSize: 7; color: isSel ? green : muted; align: center }
+                  }
+                }
+              }
+            }
+
+            Text { text: "2. LAYERFS PROJECT (AUTO-FORK PER AGENT)"; font: pixelBold; fontSize: 10; color: accent }
+            Flow {
+              gap: 6
+              for pr in projects key pr.name {
+                Box {
+                  padding: [6, 10]
+                  background: activeProject == pr.name ? accent : alpha(surface, 0.92)
+                  border: 1
+                  borderColor: activeProject == pr.name ? bright_foreground : border
+                  radius: 0
+                  onTap: selProject = pr.name
+                  Text { text: "${pr.name} (${pr.branch_count})"; font: pixelBold; fontSize: 9; color: activeProject == pr.name ? background : foreground }
+                }
+              }
+              Box {
+                padding: [6, 10]
+                background: selProject == "-" ? accent : alpha(surface, 0.92)
+                border: 1
+                borderColor: selProject == "-" ? bright_foreground : border
+                radius: 0
+                onTap: selProject = "-"
+                Text { text: "RAW (~/)"; font: pixel; fontSize: 9; color: selProject == "-" ? background : muted }
+              }
+            }
+
+            Text { text: "3. SHARED TASK / PROMPT (OPTIONAL)"; font: pixelBold; fontSize: 10; color: accent }
+            Box {
+              fill: width
+              padding: 8
+              background: alpha(surface, 0.92)
+              border: 1
+              borderColor: border
+              radius: 0
+              Input {
+                text: taskDraft
+                placeholder: "leave blank for interactive TUI, or type task..."
+                onChange: taskDraft = value
+              }
+            }
+
+            Box {
+              fill: width
+              padding: 14
+              background: len(picked) > 0 ? accent : surface
+              border: 2
+              borderColor: len(picked) > 0 ? bright_foreground : border
+              radius: 0
+              onTap: {
+                if len(picked) > 0 {
+                  let projArg = selProject == "-" ? "" : activeProject
+                  run("orca-hub fanout --agents ${sh(join(picked, ","))} --project ${sh(projArg)} --task ${sh(taskDraft)}")
+                  lastNotice = "Launched ${len(picked)} agents in parallel (${join(picked, ", ")})"
+                  taskDraft = ""
+                  tab = "sessions"
+                  refresh()
+                }
+              }
+              Text {
+                text: len(picked) > 0 ? "[ >> LAUNCH ${len(picked)} AGENTS IN PARALLEL ]" : "SELECT AT LEAST ONE AGENT"
+                font: pixelBold
+                fontSize: 11
+                color: len(picked) > 0 ? background : muted
+                align: center
+              }
+            }
+          }
+
+          // ==================== TAB 3: LAYERFS-ARROW ====================
+          else {
+            Box {
+              fill: width
+              padding: 12
+              background: alpha(surface, 0.94)
+              border: 2
+              borderColor: alpha(accent, 0.7)
+              radius: 0
+              Column {
+                gap: 8
+                Text { text: "APACHE ARROW + PARQUET + ZSTD STORE"; font: pixelBold; fontSize: 10; color: accent }
+                Row {
+                  gap: 8
+                  Box {
+                    weight: 1; padding: 8; background: alpha(background, 0.7); border: 1; borderColor: border; radius: 0
+                    Column { gap: 2; Text { text: "${lfs.commit_count ?? 0}"; font: pixelBold; fontSize: 16; color: bright_blue; align: center }; Text { text: "COMMITS"; font: pixel; fontSize: 7; color: muted; align: center } }
+                  }
+                  Box {
+                    weight: 1; padding: 8; background: alpha(background, 0.7); border: 1; borderColor: border; radius: 0
+                    Column { gap: 2; Text { text: "${lfs.unique_blobs ?? 0}"; font: pixelBold; fontSize: 16; color: bright_magenta; align: center }; Text { text: "BLOBS"; font: pixel; fontSize: 7; color: muted; align: center } }
+                  }
+                  Box {
+                    weight: 1; padding: 8; background: alpha(background, 0.7); border: 1; borderColor: border; radius: 0
+                    Column { gap: 2; Text { text: "${lfs.dedup_pct ?? 0}%"; font: pixelBold; fontSize: 16; color: green; align: center }; Text { text: "SAVED"; font: pixel; fontSize: 7; color: muted; align: center } }
+                  }
+                }
+                Text { text: "Logical: ${fmtBytes(lfs.logical_bytes ?? 0)}  |  ZSTD Pack: ${fmtBytes(lfs.stored_bytes ?? 0)}  |  PyArrow ${lfs.arrow_version ?? "26"}"; font: mono; fontSize: 10; color: muted }
+              }
+            }
+
+            // Import new project folder
+            Box {
+              fill: width
+              padding: 10
+              background: alpha(surface, 0.9)
+              border: 1
+              borderColor: border
+              radius: 0
+              Column {
+                gap: 8
+                Text { text: "IMPORT DIRECTORY AS LAYERFS PROJECT"; font: pixelBold; fontSize: 9; color: foreground }
+                Row {
+                  gap: 6
+                  Input { text: newProjName; placeholder: "project name"; onChange: newProjName = value; weight: 1 }
+                  Input { text: newProjDir; placeholder: "/root/myproj"; onChange: newProjDir = value; weight: 2 }
+                }
+                Button {
+                  text: "import into arrow store"
+                  color: accent
+                  onTap: {
+                    if trim(newProjName) != "" && trim(newProjDir) != "" {
+                      run("orca-hub init ${sh(trim(newProjName))} ${sh(trim(newProjDir))}")
+                      selProject = trim(newProjName)
+                      lastNotice = "Imported project ${trim(newProjName)}"
+                      newProjName = ""
+                      refresh()
+                    }
+                  }
+                }
+              }
+            }
+
+            for pr in projects key pr.name {
+              Box {
+                fill: width
+                padding: 12
+                background: alpha(surface, 0.94)
+                border: 1
+                borderColor: border
+                radius: 0
+                Column {
+                  gap: 8
+                  Row {
+                    align: center
+                    Text { text: upper(pr.name); font: pixelBold; fontSize: 12; color: bright_blue; weight: 1 }
+                    Text { text: "${pr.branch_count} BRANCHES"; font: pixel; fontSize: 8; color: accent }
+                  }
+                  Text { text: pr.source_dir; font: mono; fontSize: 9; color: muted; maxLines: 1 }
+                  for br in pr.branches key br.name {
+                    Row {
+                      gap: 6
+                      align: center
+                      Text { text: br.name; font: mono; fontSize: 10; color: br.name == "main" ? green : foreground; weight: 1; maxLines: 1 }
+                      Text { text: take(br.head, 7); font: pixel; fontSize: 8; color: muted }
+                      if br.name != "main" {
+                        Box {
+                          width: 48
+                          padding: [4, 4]; background: alpha(blue, 0.18); border: 1; borderColor: alpha(blue, 0.5); radius: 0
+                          onTap: { run("orca-hub checkpoint ${sh(pr.name)} ${sh(br.name)}"); lastNotice = "Checkpointed ${pr.name}/${br.name}"; refresh() }
+                          Text { text: "SAVE"; font: pixel; fontSize: 8; color: bright_blue; align: center }
+                        }
+                        Box {
+                          width: 44
+                          padding: [4, 4]; background: alpha(green, 0.18); border: 1; borderColor: alpha(green, 0.5); radius: 0
+                          onTap: { run("orca-hub publish ${sh(pr.name)} ${sh(br.name)}"); lastNotice = "Published ${pr.name}/${br.name} -> main"; refresh() }
+                          Text { text: "PUB"; font: pixel; fontSize: 8; color: green; align: center }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

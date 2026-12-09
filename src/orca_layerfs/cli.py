@@ -1,0 +1,163 @@
+"""Unified CLI for `orca-hub` (multi-agent orchestrator) and `layerfs-arrow` (columnar LayerFS)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any
+
+from .orchestrator import OrcaOrchestrator
+
+
+def _out(obj: Any) -> None:
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="orca-hub",
+        description="Orca × LayerFS-Arrow: High-performance multi-agent orchestrator & columnar layered filesystem",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    # HUD / status
+    p_hud = sub.add_parser("hud", help="Fast unified JSON snapshot for Orca widget")
+    p_hud.add_argument("--telemetry", action="store_true", help="Also append batch to Arrow IPC telemetry")
+
+    p_ls = sub.add_parser("list", help="List all active terminal sessions")
+    p_ls.add_argument("--no-dirty", action="store_true")
+
+    # Spawn single agent
+    p_spawn = sub.add_parser("spawn", help="Launch an agent in an isolated LayerFS branch + tmux session")
+    p_spawn.add_argument("--agent", required=True, help="Agent key: claude, codex, kimi, agy, opencode, cursor-agent, pi, mcode, grok, bash")
+    p_spawn.add_argument("--project", default="", help="LayerFS project name")
+    p_spawn.add_argument("--branch", default="", help="Branch name (auto-forked if omitted)")
+    p_spawn.add_argument("--from", dest="from_branch", default="main")
+    p_spawn.add_argument("--task", default="", help="Initial prompt / task")
+    p_spawn.add_argument("--cwd", default="", help="Working directory when not using a LayerFS project")
+
+    # Parallel multi-agent fanout
+    p_fan = sub.add_parser("fanout", help="Launch multiple agents simultaneously in isolated LayerFS branches")
+    p_fan.add_argument("--agents", required=True, help="Comma-separated agents, e.g. claude,codex,kimi")
+    p_fan.add_argument("--project", default="", help="LayerFS project name")
+    p_fan.add_argument("--from", dest="from_branch", default="main")
+    p_fan.add_argument("--task", default="", help="Shared task / prompt for all launched agents")
+    p_fan.add_argument("--cwd", default="", help="Working directory when not using a LayerFS project")
+
+    # Session controls
+    p_send = sub.add_parser("send", help="Send text or ^C to a running session")
+    p_send.add_argument("session")
+    p_send.add_argument("text")
+
+    p_stop = sub.add_parser("stop", help="Stop a running session (checkpoints LayerFS first by default)")
+    p_stop.add_argument("session")
+    p_stop.add_argument("--no-checkpoint", action="store_true")
+
+    p_scp = sub.add_parser("checkpoint-session", help="Checkpoint a session's LayerFS workspace")
+    p_scp.add_argument("session")
+    p_scp.add_argument("-m", "--message", default="")
+
+    p_spub = sub.add_parser("publish-session", help="Publish a session's LayerFS branch to main")
+    p_spub.add_argument("session")
+    p_spub.add_argument("--force", action="store_true")
+
+    # LayerFS subcommands
+    p_init = sub.add_parser("init", help="Import a directory as a new LayerFS-Arrow project")
+    p_init.add_argument("project")
+    p_init.add_argument("source_dir")
+
+    p_fork = sub.add_parser("fork", help="Instant O(1) fork of a LayerFS branch")
+    p_fork.add_argument("project")
+    p_fork.add_argument("branch")
+    p_fork.add_argument("--from", dest="from_branch", default="main")
+    p_fork.add_argument("--no-materialize", action="store_true")
+
+    p_cp = sub.add_parser("checkpoint", help="Checkpoint a LayerFS branch workspace")
+    p_cp.add_argument("project")
+    p_cp.add_argument("branch")
+    p_cp.add_argument("-m", "--message", default="checkpoint")
+    p_cp.add_argument("--author", default="user")
+
+    p_diff = sub.add_parser("diff", help="Diff a LayerFS branch workspace against head")
+    p_diff.add_argument("project")
+    p_diff.add_argument("branch")
+
+    p_pub = sub.add_parser("publish", help="3-way conflict-checked publish of branch onto main")
+    p_pub.add_argument("project")
+    p_pub.add_argument("branch")
+    p_pub.add_argument("--force", action="store_true")
+    p_pub.add_argument("--no-sync", action="store_true")
+
+    p_rew = sub.add_parser("rewind", help="Rewind a branch to an earlier commit")
+    p_rew.add_argument("project")
+    p_rew.add_argument("branch")
+    p_rew.add_argument("commit")
+
+    p_hist = sub.add_parser("history", help="Show commit history from Apache Parquet ledger")
+    p_hist.add_argument("--project", default=None)
+    p_hist.add_argument("--branch", default=None)
+    p_hist.add_argument("--limit", type=int, default=20)
+
+    sub.add_parser("status", help="Show LayerFS-Arrow store summary & dedup ratio")
+    sub.add_parser("compact-telemetry", help="Compact hot Arrow IPC telemetry into ZSTD Parquet")
+
+    args = parser.parse_args(argv)
+    orca = OrcaOrchestrator()
+
+    try:
+        if args.cmd == "hud":
+            _out(orca.hud(log_telemetry=args.telemetry))
+        elif args.cmd == "list":
+            _out(orca.list_sessions(include_dirty=not args.no_dirty))
+        elif args.cmd == "spawn":
+            _out(orca.spawn(
+                agent=args.agent,
+                project=args.project,
+                branch=args.branch,
+                from_branch=args.from_branch,
+                task=args.task,
+                cwd=args.cwd,
+            ))
+        elif args.cmd == "fanout":
+            _out(orca.fanout(
+                agents=args.agents.split(","),
+                project=args.project,
+                from_branch=args.from_branch,
+                task=args.task,
+                cwd=args.cwd,
+            ))
+        elif args.cmd == "send":
+            _out(orca.send_input(args.session, args.text))
+        elif args.cmd == "stop":
+            _out(orca.stop_session(args.session, checkpoint_first=not args.no_checkpoint))
+        elif args.cmd == "checkpoint-session":
+            _out(orca.checkpoint_session(args.session, message=args.message))
+        elif args.cmd == "publish-session":
+            _out(orca.publish_session(args.session, force=args.force))
+        elif args.cmd == "init":
+            _out(orca.store.init_project(args.project, args.source_dir))
+        elif args.cmd == "fork":
+            _out(orca.store.fork_branch(args.project, args.branch, from_branch=args.from_branch, materialize=not args.no_materialize))
+        elif args.cmd == "checkpoint":
+            _out(orca.store.checkpoint(args.project, args.branch, message=args.message, author=args.author))
+        elif args.cmd == "diff":
+            _out(orca.store.diff_workspace(args.project, args.branch))
+        elif args.cmd == "publish":
+            _out(orca.store.publish(args.project, args.branch, force=args.force, sync_source=not args.no_sync))
+        elif args.cmd == "rewind":
+            _out(orca.store.rewind(args.project, args.branch, args.commit))
+        elif args.cmd == "history":
+            _out(orca.store.history(project=args.project, branch=args.branch, limit=args.limit))
+        elif args.cmd == "status":
+            _out(orca.store.summary())
+        elif args.cmd == "compact-telemetry":
+            _out(orca.telemetry.compact())
+        return 0
+    except Exception as exc:
+        _out({"ok": False, "error": str(exc)})
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

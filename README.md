@@ -1,0 +1,59 @@
+# Orca × LayerFS-Arrow
+
+High-performance multi-agent orchestrator, Apache Arrow-backed layered filesystem, and pixel-art Omalauncher HUD widget built specifically for **Arch Linux ARM under Android proot** (zero FUSE, zero Docker, zero systemd required).
+
+## Architecture
+
+```text
+Omalauncher Pixel Widget (72-orca.owl)
+  ├── Animated Brand Pixel Mascots (Claude, Codex, Kimi, Antigravity, OpenCode, Cursor, Pi, MiniMax, Grok)
+  ├── Single Unified Launcher  ──► `orca-hub fanout` (parallel ThreadPoolExecutor fork + materialize + tmux)
+  └── Live Session HUD (<90ms) ──► Single-fork `tmux list-panes -a` + zero-fork `/proc` tree reader
+                                         │
+                                         ▼
+                        LayerFS-Arrow Storage Engine
+  ├── Manifests  : Apache Arrow IPC (Feather V2 + ZSTD), zero-copy `pa.memory_map()` reads
+  ├── Blobs      : Append-only ZSTD packfiles (`packs/pack-XXXX.zst`, 1 sequential write/commit)
+  ├── Blob Index : Apache Arrow IPC (`index/blobs.arrow`)
+  ├── Commits    : Apache Parquet ZSTD columnar ledger (`commits/commits.parquet`)
+  └── Telemetry  : LSM hot Arrow IPC stream (`hot.arrowlog`) ──► ZSTD Parquet compaction (`sessions.parquet`)
+```
+
+## Measured Performance (Android 15 · Arch Linux ARM64 proot · PyArrow 26.0.1)
+
+Run `python3 benchmarks/bench_arrow_vs_sqlite.py` to reproduce on your device:
+
+| Workload | Naive SQLite + Loose Blobs | Orca × LayerFS-Arrow | Improvement |
+| --- | --- | --- | --- |
+| Write 2,000-file checkpoint + blobs | 3,192.51 ms (2,235 KiB) | **11.36 ms** (163.2 KiB) | **281.0× faster · 13.7× smaller** |
+| Open 2,000-file manifest (`mmap`) | — | **0.70 ms** | Zero-copy Arrow IPC |
+| 10,000-row session telemetry write | 15.58 ms (344 KiB) | **7.96 ms** (54.7 KiB) | **2.0× faster · 6.3× smaller** |
+| Full multi-session HUD poll | — | **~70–90 ms** | 1 `tmux` fork + direct `/proc` |
+
+## Quick Start
+
+```bash
+# 1. Import a project folder into the Arrow+ZSTD store
+orca-hub init myproj /path/to/repo
+
+# 2. Launch multiple different agents simultaneously on isolated LayerFS branches
+orca-hub fanout --agents claude,codex,kimi,agy --project myproj --task "Review and optimize the parser"
+
+# 3. Inspect live sessions & LayerFS stats
+orca-hub hud
+orca-hub status
+
+# 4. Checkpoint, diff, publish (3-way conflict checked), or rewind
+orca-hub checkpoint myproj claude-a1b2 -m "finished refactor"
+orca-hub publish myproj claude-a1b2
+orca-hub rewind myproj claude-a1b2 <commit-id>
+```
+
+## Pixel-Art Omalauncher Widget
+
+Copy `widgets/72-orca.owl` into `~/.config/omalauncher/widgets/72-orca.owl`:
+- **Home Tile**: Animated pixel Orca header + live session rows with each agent's own animated brand pixel mascot (`RUN` / `ASK!` / `IDLE` / `DONE` / `ERR`). Tap any session to `tmux attach` immediately.
+- **Unified Control Center (`screen {}`)**:
+  - `SESSIONS`: Live multi-line terminal output preview, `ATTACH`, `SAVE` (Arrow checkpoint), `PUB` (3-way merge to `main`), `MSG` (send prompt or `^C`), `STOP`.
+  - `+ LAUNCH`: Multi-select any combination of the 9 installed coding agents in a 3×3 pixel mascot grid, pick a LayerFS project, and fan out all selected agents in parallel.
+  - `LAYERFS`: Columnar Arrow/Parquet/ZSTD dedup telemetry, branch list, and directory import.
