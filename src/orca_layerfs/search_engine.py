@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import struct
 import time
 import uuid
@@ -380,10 +381,16 @@ class DataFusionEngine:
         return ctx
 
     def query(self, sql: str, limit: int = 100) -> dict[str, Any]:
-        """Execute a vectorized Apache DataFusion 55 SQL query and return JSON-safe rows."""
+        """Execute a read-only vectorized Apache DataFusion 55 SQL query and return JSON-safe rows."""
         t0 = time.perf_counter()
         if not HAS_DATAFUSION:
             return {"ok": False, "error": "datafusion not installed"}
+        clean_sql = re.sub(r"/\*.*?\*/|--[^\n]*", " ", sql or "", flags=re.S).strip()
+        first_kw = clean_sql.split(None, 1)[0].upper() if clean_sql else ""
+        if first_kw not in ("SELECT", "WITH", "EXPLAIN", "SHOW", "DESCRIBE") or ";" in clean_sql.rstrip(";"):
+            return {"ok": False, "error": "read_only_sql_enforced: only single SELECT/WITH/EXPLAIN/SHOW queries allowed"}
+        if re.search(r"\b(COPY|INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|ATTACH|DETACH)\b", clean_sql, re.I):
+            return {"ok": False, "error": "read_only_sql_enforced: write/DDL statements are forbidden"}
         ctx = self.create_context()
         batches = ctx.sql(sql).collect()
         if not batches:

@@ -216,6 +216,13 @@ class OrcaOrchestrator:
             self._reaper = AgentReaper(self.home)
         return self._reaper
 
+    @property
+    def supervisor(self):
+        if not hasattr(self, "_supervisor") or self._supervisor is None:
+            from .supervisor import SwarmSupervisor
+            self._supervisor = SwarmSupervisor(self)
+        return self._supervisor
+
     def _fast_layerfs_summary(self) -> dict[str, Any]:
         if self.summary_cache_path.exists():
             try:
@@ -513,15 +520,18 @@ class OrcaOrchestrator:
         allow_unauth: bool = False,
     ) -> dict[str, Any]:
         """Launch a single agent in a hybrid-isolated agentenv + LayerFS branch + tmux session."""
-        from .agentenv import prepare_session_env
+        from .agentenv import _valid_session_name, prepare_session_env
 
         t0 = time.perf_counter()
+        if session_override:
+            session_override = _valid_session_name(session_override)
         agent = agent.strip().lower()
         gate = self.preflight_agent(agent, allow_unauth=allow_unauth)
         if gate is not None:
             return gate
         short_id = uuid.uuid4().hex[:4]
         workspace = cwd or str(Path.home())
+        preserved: dict[str, Any] | None = None
 
         if project:
             if not branch:
@@ -531,6 +541,14 @@ class OrcaOrchestrator:
             if not proj:
                 raise KeyError(f"LayerFS project not found: {project} (run `orca-hub init <name> <dir>` first)")
             if branch in proj["branches"]:
+                # materialize() deletes and overwrites anything that differs from
+                # the branch head. A resume has to commit those edits first, or
+                # bringing the session back throws the work away.
+                preserved = None
+                if session_override or resume_cmd:
+                    preserved = self._preserve_dirty_workspace(project, branch, author=agent)
+                    if preserved and preserved.get("ok") is False:
+                        return preserved
                 mat = self.store.materialize(project, branch)
                 workspace = mat["workspace"]
             elif auto_fork:
@@ -637,6 +655,7 @@ class OrcaOrchestrator:
             "mcp_config": env_info.get("mcp_config", ""),
             "task": task,
             "tmux_host": tmux_host,
+            "checkpoint": preserved,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
@@ -735,6 +754,11 @@ class OrcaOrchestrator:
         planner: str = "fast",
         plan_only: bool = False,
         skip_unsubscribed: bool = True,
+        orchestrator_mode: bool = False,
+        lead_agent: str = "",
+        auto_merge: bool = False,
+        verify_cmd: str = "",
+        idle_done_secs: int = 18,
     ) -> dict[str, Any]:
         """Decompose goal into a DAG Task Board, post squad plan on Arrow Bus, and launch Wave 1 (unless plan_only)."""
         from .dispatcher import build_fast_plan, build_llm_plan, parse_goal_directives
@@ -832,13 +856,25 @@ class OrcaOrchestrator:
                 "branch": br,
             })
 
+        team_mode = "plan_only" if plan_only else ("orchestrator" if orchestrator_mode else "auto")
+        orch_cfg = (
+            {
+                "lead_agent": lead_agent.strip().lower(),
+                "auto_merge": bool(auto_merge),
+                "verify_cmd": verify_cmd.strip(),
+                "idle_done_secs": int(idle_done_secs),
+            }
+            if orchestrator_mode
+            else None
+        )
         team_obj = self.board.create_team_plan(
             team_id=team_id,
             goal=goal.strip(),
             project=project,
             from_branch=from_branch,
             tasks=roster,
-            mode="plan_only" if plan_only else "auto",
+            mode=team_mode,
+            orchestrator_cfg=orch_cfg,
         )
 
         summary_lines = " | ".join(f"{t['task_id']}:@{t['agent']}({t['role']},W{t['wave']})" for t in team_obj["tasks"])
@@ -861,7 +897,8 @@ class OrcaOrchestrator:
         return {
             "ok": len(errors) == 0,
             "team_id": team_id,
-            "mode": "plan_only" if plan_only else "auto",
+            "mode": team_mode,
+            "orchestrator": orch_cfg,
             "goal": goal,
             "planner": planner,
             "cursor": team_obj["cursor"],
@@ -872,6 +909,79 @@ class OrcaOrchestrator:
             "count": len(launched),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+
+    def orchestrate(
+        self,
+        goal: str,
+        agents: list[str],
+        project: str = "",
+        from_branch: str = "main",
+        cwd: str = "",
+        planner: str = "fast",
+        plan_only: bool = False,
+        lead_agent: str = "",
+        auto_merge: bool = False,
+        verify_cmd: str = "",
+        watch: bool = False,
+    ) -> dict[str, Any]:
+        """Launch a closed-loop Orchestrator-mode swarm with automatic feedback, conflict radar & next actions."""
+        res = self.dispatch(
+            goal=goal,
+            agents=agents,
+            project=project,
+            from_branch=from_branch,
+            cwd=cwd,
+            planner=planner,
+            plan_only=plan_only,
+            orchestrator_mode=True,
+            lead_agent=lead_agent,
+            auto_merge=auto_merge,
+            verify_cmd=verify_cmd,
+        )
+        if watch and res.get("ok") and not plan_only:
+            res["report"] = self.supervisor.watch_team(res["team_id"])
+        return res
+
+    def converge(
+        self,
+        team_id: str,
+        apply: bool = False,
+        continue_session: bool = False,
+        prompt: str = "",
+    ) -> dict[str, Any]:
+        """orca.converge.v1: read-only feedback/conflict check, clean `--apply` merge, and `--continue` next session."""
+        return self.supervisor.converge(
+            team_id=team_id,
+            apply=apply,
+            continue_session=continue_session,
+            prompt=prompt,
+        )
+
+    def supervise(self, team_id: str = "", watch: bool = False, interval_s: float = 4.0) -> dict[str, Any]:
+        if watch and team_id:
+            return self.supervisor.watch_team(team_id, interval_s=interval_s)
+        return self.supervisor.tick_active_teams(passive=False, team_id=team_id, notify=True)
+
+    def team_report(self, team_id: str = "") -> dict[str, Any]:
+        tid = team_id
+        if not tid:
+            snap = self.board.fast_summary(limit_teams=1)
+            active = snap.get("active_team")
+            if not active:
+                return {"ok": False, "error": "no teams found on board"}
+            tid = active["team_id"]
+        team = self.board.get_team(tid)
+        if not team:
+            return {"ok": False, "error": f"team not found: {tid}"}
+        if team.get("report"):
+            return team["report"]
+        return self.supervisor.synthesize_team(tid, notify=False, run_actions=False)
+
+    def merge_team(self, team_id: str, force: bool = False) -> dict[str, Any]:
+        return self.supervisor.merge_team(team_id, force=force, update_report=True)
+
+    def review_team(self, team_id: str, agent: str = "auto", prompt: str = "") -> dict[str, Any]:
+        return self.supervisor.review_team(team_id, agent=agent, prompt=prompt)
 
     def worker_start(
         self,
@@ -1036,6 +1146,13 @@ class OrcaOrchestrator:
         wave_launched: list[dict[str, Any]] = []
         if auto_advance and res.get("newly_ready"):
             wave_launched, _ = self._launch_ready_tasks(team_id)
+
+        # When the final task in a team finishes, automatically synthesize feedback, conflict radar & converge bus event!
+        if res.get("team_status") in ("completed", "failed") and not res.get("idempotent"):
+            try:
+                res["report"] = self.supervisor.synthesize_team(team_id, notify=True, run_actions=True)
+            except Exception as exc:
+                res["report_error"] = str(exc)
 
         res["wave_launched"] = wave_launched
         return res
@@ -1489,6 +1606,36 @@ class OrcaOrchestrator:
         sp = self.spawn(agent=ag, project=project, branch=branch, task=prompt, auto_fork=False)
         return {"ok": True, "mode": "resumed_worktree", "session": sp["session"], "agent": ag, "spawn": sp}
 
+    def _preserve_dirty_workspace(self, project: str, branch: str, author: str = "") -> dict[str, Any] | None:
+        """Commit real workspace edits before a resume checks the tree back out.
+
+        ``.git/index`` changes when an agent runs ``git status``. That is not
+        source work, and checkpointing it alone would look like a write that
+        did not happen.
+        """
+        try:
+            diff = self.store.diff_workspace(project, branch)
+        except Exception:
+            return None
+        paths = list(diff.get("added") or []) + list(diff.get("modified") or []) + list(diff.get("deleted") or [])
+        meaningful = [path for path in paths if path != ".git/index" and not str(path).startswith(".git/")]
+        if not meaningful:
+            return None
+        try:
+            saved = self.store.checkpoint(
+                project,
+                branch,
+                message="checkpoint uncommitted workspace",
+                author=author or "agent",
+            )
+        except Exception as exc:
+            return {"ok": False, "error": f"checkpoint before resume failed: {exc}", "project": project, "branch": branch}
+        if saved.get("ok") is False:
+            return saved
+        saved = dict(saved)
+        saved["preserved"] = meaningful
+        return saved
+
     def _latest_meta_for_branch(
         self, project: str, branch: str, agent: str = ""
     ) -> tuple[str, dict[str, Any]]:
@@ -1821,14 +1968,27 @@ class OrcaOrchestrator:
             except Exception:
                 bus_recent = []
         board_snap: dict[str, Any] = {"cursor": 0, "team_count": 0, "active_team": None, "teams": []}
+        converge_snap: dict[str, Any] | None = None
         if self.board_state_path.exists():
             try:
                 raw_b = json.loads(self.board_state_path.read_text(encoding="utf-8"))
                 teams_l = sorted(raw_b.get("teams", {}).values(), key=lambda t: t.get("created_at_ms", 0), reverse=True)
+                if any(t.get("mode") == "orchestrator" and t.get("status") == "active" for t in teams_l[:4]):
+                    try:
+                        self.supervisor.tick_active_teams(sessions=sessions, passive=True, notify=True)
+                        raw_b = json.loads(self.board_state_path.read_text(encoding="utf-8"))
+                        teams_l = sorted(raw_b.get("teams", {}).values(), key=lambda t: t.get("created_at_ms", 0), reverse=True)
+                    except Exception:
+                        pass
+                active_t = teams_l[0] if teams_l else None
+                if active_t:
+                    rep = active_t.get("report") or {}
+                    if isinstance(rep.get("converge"), dict):
+                        converge_snap = rep["converge"]
                 board_snap = {
                     "cursor": int(raw_b.get("cursor", 0)),
                     "team_count": len(teams_l),
-                    "active_team": teams_l[0] if teams_l else None,
+                    "active_team": active_t,
                     "teams": teams_l[:3],
                 }
             except Exception:
@@ -1881,6 +2041,7 @@ class OrcaOrchestrator:
             "phantom": phantom,
             "bus": {"count": len(bus_recent), "recent": bus_recent},
             "board": board_snap,
+            "converge": converge_snap or {},
             "graph": graph,
             "commands": [c["cmd"] for c in ORCA_SLASH_COMMANDS],
             "skills": [s["name"] for s in local_skills],

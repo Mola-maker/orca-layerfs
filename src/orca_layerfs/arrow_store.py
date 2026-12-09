@@ -178,6 +178,29 @@ def _slug(name: str) -> str:
     return urllib.parse.quote(name, safe="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 
 
+def _valid_commit_id(commit_id: str) -> str:
+    """Validate a LayerFS commit ID / prefix so `manifests/<id>.arrow` never escapes manifests/."""
+    if not commit_id or "/" in commit_id or "\\" in commit_id or ".." in commit_id:
+        raise ValueError(f"unsafe commit id: {commit_id!r}")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", commit_id):
+        raise ValueError(f"invalid commit id: {commit_id!r}")
+    return commit_id
+
+
+def _safe_rel_path(ws: Path, rel: str) -> Path:
+    """Resolve a manifest relative path and forbid escaping outside the worktree."""
+    if not rel or rel.startswith("/") or "\x00" in rel:
+        raise ValueError(f"unsafe manifest path: {rel!r}")
+    parts = Path(rel).parts
+    if any(p in ("..", "") for p in parts):
+        raise ValueError(f"manifest path escapes worktree: {rel!r}")
+    ws_resolved = ws.resolve()
+    dst = (ws_resolved / rel).resolve()
+    if dst != ws_resolved and ws_resolved not in dst.parents:
+        raise ValueError(f"manifest path escapes worktree: {rel!r}")
+    return dst
+
+
 def _valid_project(name: str) -> str:
     if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,62}", name):
         raise ValueError(f"invalid project name: {name!r} (use lowercase a-z, 0-9, ., _, -)")
@@ -379,6 +402,7 @@ class ArrowLayerFS:
                 {"path": [], "sha256": [], "size": [], "mtime_ns": [], "mode": [], "inode": []},
                 schema=MANIFEST_SCHEMA,
             )
+        commit_id = _valid_commit_id(commit_id)
         p = self.manifests_dir / f"{commit_id}.arrow"
         if not p.exists():
             return pa.Table.from_pydict(
@@ -795,9 +819,7 @@ class ArrowLayerFS:
 
     def resolve_commit_id(self, project: str, ref: str) -> str:
         """Resolve an exact commit ID or unique prefix (>=4 chars) within a project."""
-        ref = ref.strip()
-        if not ref:
-            raise ValueError("empty commit reference")
+        ref = _valid_commit_id(ref.strip())
         exact = self.manifests_dir / f"{ref}.arrow"
         if exact.exists():
             return ref
@@ -914,7 +936,7 @@ class ArrowLayerFS:
         removed = 0
         for rel in existing_paths - set(target_map.keys()):
             try:
-                (ws / rel).unlink()
+                _safe_rel_path(ws, rel).unlink()
                 removed += 1
             except OSError:
                 pass
@@ -939,8 +961,8 @@ class ArrowLayerFS:
         pack_handles: dict[int, Any] = {}
         try:
             for _pack_id, _offset, sha, rel, mode in to_write:
+                dst = _safe_rel_path(ws, rel)
                 raw = self._decode_blob_raw(sha, blob_idx, dctx, dict_dctx, pack_handles)
-                dst = ws / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 with open(dst, "wb") as out:
                     out.write(raw)

@@ -511,6 +511,140 @@ class TestLayerFSFullMatrix(unittest.TestCase):
         doc_txt = render_doctor(rep)
         self.assertIn("ORCA // DOCTOR", doc_txt)
 
+    # 12. TUIDrive grok/kimi/pi idle & Turn-failed detection + security boundaries
+    def test_12_tuidrive_grok_kimi_pi_and_security_boundaries(self) -> None:
+        from orca_layerfs.arrow_store import _safe_rel_path
+        from orca_layerfs.board import ArrowTaskBoard
+        from orca_layerfs.mcp_server import _fast_batch_search
+        from orca_layerfs.tuidrive import analyze_screen
+
+        # Grok Turn failed -> error (NOT working!)
+        g_err = analyze_screen("grok", [
+            "┃  Turn failed: Grok stopped before this turn finished (the agent process exited or was restarted).",
+            "│ ❯",
+            "Shift+Tab:mode  │  Ctrl+x:shortcuts",
+        ], has_child_proc=True)
+        self.assertEqual(g_err.state, "error")
+
+        # Grok idle prompt -> idle (NOT working!)
+        g_idle = analyze_screen("grok", ["Done.", "│ ❯", "Shift+Tab:mode  │  Ctrl+x:shortcuts"], has_child_proc=True)
+        self.assertEqual(g_idle.state, "idle")
+
+        # Kimi static "K3.1 Pro thinking: high" footer -> idle (NOT false working!)
+        k_idle = analyze_screen("kimi", [
+            "│ >",
+            "Ask When Needed  K3.1 Pro thinking: high  .../workspaces/t-8311-kimi  context: 8% (72.8k/1M)",
+        ], has_child_proc=True)
+        self.assertEqual(k_idle.state, "idle")
+
+        # Pi finished prompt -> idle (NOT working!)
+        p_idle = analyze_screen("pi", [
+            "────────────────────────────────────────",
+            "↑141k ↓3.5k R312k CH98.2% $0.182 4.0%/1.0M (auto)   step-5 • medium",
+        ], has_child_proc=True)
+        self.assertEqual(p_idle.state, "idle")
+
+        # Board security: pending task cannot be claimed, repeat complete is idempotent
+        board = ArrowTaskBoard(self.home)
+        team = board.create_team_plan(
+            "t-sec", "goal", "proj", "main",
+            [
+                {"task_id": "T1", "agent": "pi", "role": "CORE", "subtask": "a", "depends_on": []},
+                {"task_id": "T2", "agent": "kimi", "role": "QA", "subtask": "b", "depends_on": ["T1"]},
+            ],
+        )
+        pend = board.claim_task("t-sec", "T2", actor="kimi")
+        self.assertFalse(pend["ok"])
+        self.assertEqual(pend["reason"], "dependencies_not_satisfied")
+        c1 = board.complete_task("t-sec", "T1", actor="pi", summary="ok")
+        # Even with stale seen_cursor from before c1, repeat complete is idempotent!
+        c2 = board.complete_task("t-sec", "T1", actor="pi", summary="dup", seen_cursor=team["cursor"])
+        self.assertTrue(c1["ok"])
+        self.assertTrue(c2["ok"])
+        self.assertTrue(c2.get("idempotent"))
+
+        # Manifest path traversal & commit_id / session_name escape blocked
+        from orca_layerfs.agentenv import cleanup_session_env, prepare_session_env
+        with self.assertRaises(ValueError):
+            _safe_rel_path(self.repo, "../escape.txt")
+        with self.assertRaises(ValueError):
+            _safe_rel_path(self.repo, "/etc/passwd")
+        with self.assertRaises(ValueError):
+            self.fs._read_manifest_table("../escape")
+        with self.assertRaises(ValueError):
+            self.fs.resolve_commit_id("proj", "../escape")
+        with self.assertRaises(ValueError):
+            prepare_session_env(self.home, "../escape", "pi", str(self.repo))
+        with self.assertRaises(ValueError):
+            cleanup_session_env(self.home, "../escape")
+
+        # MCP fast_batch_search enforces LAYERFS_WORKSPACE boundary
+        with mock.patch.dict(os.environ, {"LAYERFS_WORKSPACE": str(self.repo)}):
+            with self.assertRaises(ValueError):
+                _fast_batch_search(["hello"], cwd=str(self.tmp))
+
+        # DataFusion read-only SQL guard
+        if HAS_DATAFUSION:
+            dfe = DataFusionEngine(self.home)
+            bad_sql = dfe.query("DROP TABLE commits")
+            self.assertFalse(bad_sql["ok"])
+            self.assertIn("read_only_sql_enforced", bad_sql["error"])
+
+    # 13. Closed-loop Orchestrator Mode & `orca.converge.v1` contract (--apply & --continue)
+    def test_13_orchestrator_converge_v1_feedback_apply_and_continue(self) -> None:
+        os.environ["ORCA_NO_NOTIFY"] = "1"
+        orca = OrcaOrchestrator(home=self.home)
+        orca.store.init_project("proj", self.repo)
+
+        f1 = orca.store.fork_branch("proj", "t-orch-pi")
+        f2 = orca.store.fork_branch("proj", "t-orch-kimi")
+        (Path(f1["workspace"]) / "src" / "pi_feature.py").write_text("PI = 1\n", encoding="utf-8")
+        (Path(f2["workspace"]) / "src" / "kimi_ui.py").write_text("KIMI = 2\n", encoding="utf-8")
+
+        orca.board.create_team_plan(
+            team_id="t-orch",
+            goal="Implement feature and UI",
+            project="proj",
+            from_branch="main",
+            tasks=[
+                {"task_id": "T1", "agent": "pi", "role": "CORE", "subtask": "impl", "branch": "t-orch-pi"},
+                {"task_id": "T2", "agent": "kimi", "role": "UI", "subtask": "ui", "branch": "t-orch-kimi"},
+            ],
+            mode="orchestrator",
+            orchestrator_cfg={"lead_agent": "", "auto_merge": False, "verify_cmd": ""},
+        )
+        # Complete both tasks -> triggers automatic synthesis + `kind="converge"` bus event
+        orca.complete_task("t-orch", "T1", summary="added pi_feature.py")
+        res2 = orca.complete_task("t-orch", "T2", summary="added kimi_ui.py")
+        self.assertEqual(res2["team_status"], "completed")
+        self.assertIn("report", res2)
+
+        # Bus received a kind="converge" message automatically
+        cv_msgs = [m for m in orca.bus.read_all(team_id="t-orch", limit=20) if m.get("kind") == "converge"]
+        self.assertGreaterEqual(len(cv_msgs), 1)
+
+        # Read-only orca.converge.v1 contract check
+        cv = orca.converge("t-orch")
+        self.assertTrue(cv["ok"])
+        self.assertEqual(cv["contract"], "orca.converge.v1")
+        self.assertTrue(cv["terminal"])
+        self.assertTrue(cv["publish_allowed"])
+        self.assertEqual(cv["next_action"]["kind"], "continue_session")
+        self.assertEqual(len(cv["conflicts"]), 0)
+
+        # Clean --apply converges both branches onto main & syncs repo
+        applied = orca.converge("t-orch", apply=True)
+        self.assertTrue(applied["ok"], applied)
+        self.assertTrue((self.repo / "src" / "pi_feature.py").exists())
+        self.assertTrue((self.repo / "src" / "kimi_ui.py").exists())
+
+        # --continue spawns next session using backend next_action.prompt (mocked spawn)
+        with mock.patch.object(orca, "append_prompt_to_branch", return_value={"ok": True, "session": "orca-next"}) as m_cont:
+            cont = orca.converge("t-orch", continue_session=True)
+        self.assertTrue(cont["ok"])
+        self.assertEqual(cont["continued"]["session"], "orca-next")
+        m_cont.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,9 +16,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any
+
+
+def _valid_session_name(session_name: str) -> str:
+    """Validate session name so `agent-envs/<session>` can never escape the directory."""
+    if not session_name or "/" in session_name or "\\" in session_name or ".." in session_name:
+        raise ValueError(f"unsafe session name: {session_name!r}")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", session_name):
+        raise ValueError(f"invalid session name: {session_name!r}")
+    return session_name
 
 # Mirror of Magpie's internal/agentenv/agentenv.go + Orca's BYOS subscription & BYOK API-key contract
 AGENT_ENV_SPECS: dict[str, dict[str, Any]] = {
@@ -260,6 +270,7 @@ def prepare_session_env(
     task_id: str = "",
 ) -> dict[str, Any]:
     """Create a hybrid-isolated agent environment directory and return env overrides + cleanup info."""
+    session_name = _valid_session_name(session_name)
     ws_path = Path(workspace)
     tmp_dir = ws_path / ".tmp"
     cache_dir = ws_path / ".cache"
@@ -330,7 +341,11 @@ def prepare_session_env(
 
 
 def cleanup_session_env(store_home: Path, session_name: str) -> None:
-    iso_dir = store_home / "agent-envs" / session_name
+    session_name = _valid_session_name(session_name)
+    base = (store_home / "agent-envs").resolve()
+    iso_dir = (base / session_name).resolve()
+    if base not in iso_dir.parents:
+        raise ValueError(f"session env path escapes agent-envs: {session_name!r}")
     if iso_dir.exists():
         # Removing symlinks inside iso_dir never touches the real credential files
         shutil.rmtree(iso_dir, ignore_errors=True)

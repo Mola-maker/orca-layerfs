@@ -300,11 +300,65 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "orca_orchestrate",
+        "description": "Launch a closed-loop Orchestrator-mode swarm with automatic completion detection, synthesis report, conflict radar & next actions.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["goal"],
+            "properties": {
+                "goal": {"type": "string"},
+                "agents": {"type": "array", "items": {"type": "string"}},
+                "project": {"type": "string"},
+                "lead_agent": {"type": "string"},
+                "auto_merge": {"type": "boolean"},
+                "verify_cmd": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "orca_converge",
+        "description": "orca.converge.v1: inspect terminal team feedback/conflicts, cleanly --apply mergeable worktrees to main, or --continue next session.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "team_id": {"type": "string"},
+                "apply": {"type": "boolean"},
+                "continue_session": {"type": "boolean"},
+                "prompt": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "orca_team_report",
+        "description": "Get the synthesized Orchestrator report, worker diffs, conflict radar and recommended next actions for a team.",
+        "inputSchema": {"type": "object", "properties": {"team_id": {"type": "string"}}},
+    },
+    {
+        "name": "orca_merge_team",
+        "description": "Smart-publish all completed clean/disjoint branches of a team onto main.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["team_id"],
+            "properties": {"team_id": {"type": "string"}, "force": {"type": "boolean"}},
+        },
+    },
 ]
 
 
+def _resolve_sandboxed_cwd(cwd: str) -> Path:
+    """Restrict fast_* MCP tools inside LAYERFS_WORKSPACE when running inside an agent workspace."""
+    ws_env = os.environ.get("LAYERFS_WORKSPACE", "").strip()
+    target = Path(cwd or ws_env or os.getcwd()).resolve()
+    if ws_env:
+        ws_root = Path(ws_env).resolve()
+        if target != ws_root and ws_root not in target.parents:
+            raise ValueError(f"cwd escapes LAYERFS_WORKSPACE boundary: {target} not under {ws_root}")
+    return target
+
+
 def _fast_batch_search(queries: list[str], cwd: str, glob_pat: str = "") -> dict[str, Any]:
-    root = Path(cwd or os.environ.get("LAYERFS_WORKSPACE") or os.getcwd()).resolve()
+    root = _resolve_sandboxed_cwd(cwd)
     patterns = [(q, re.compile(q, re.MULTILINE)) for q in queries[:10] if q]
     hits: dict[str, list[str]] = {q: [] for q, _ in patterns}
     skip = {".git", ".tmp", ".cache", "node_modules", "__pycache__"}
@@ -362,7 +416,7 @@ def _run_one_check(cmd: str, cwd: str, timeout_s: int) -> dict[str, Any]:
 
 
 def _fast_run_checks(commands: list[str], cwd: str, timeout_s: int = 30) -> dict[str, Any]:
-    work = cwd or os.environ.get("LAYERFS_WORKSPACE") or os.getcwd()
+    work = str(_resolve_sandboxed_cwd(cwd))
     cmds = [c for c in commands[:6] if c.strip()]
     results: list[dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, max(1, len(cmds)))) as pool:
@@ -502,6 +556,30 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             force=bool(args.get("force", False)),
             author=env_agent,
         )
+    if name == "orca_orchestrate":
+        return orca.orchestrate(
+            goal=args["goal"],
+            agents=args.get("agents") or ["auto"],
+            project=args.get("project") or env_proj,
+            lead_agent=args.get("lead_agent", ""),
+            auto_merge=bool(args.get("auto_merge", False)),
+            verify_cmd=args.get("verify_cmd", ""),
+        )
+    if name == "orca_converge":
+        tid = args.get("team_id") or env_team
+        if not tid:
+            active = orca.board.fast_summary(limit_teams=1).get("active_team")
+            tid = active["team_id"] if active else ""
+        return orca.converge(
+            tid,
+            apply=bool(args.get("apply", False)),
+            continue_session=bool(args.get("continue_session", False)),
+            prompt=args.get("prompt", ""),
+        )
+    if name == "orca_team_report":
+        return orca.team_report(args.get("team_id") or env_team)
+    if name == "orca_merge_team":
+        return orca.merge_team(args["team_id"], force=bool(args.get("force", False)))
 
     raise KeyError(f"unknown tool: {name}")
 

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orca-layerfs"
+version = "0.8.0"
+description = "Multi-agent orchestrator, Apache Arrow + Parquet + ZSTD LayerFS, and Omalauncher pixel-art hub"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "Mola-maker" }]
+dependencies = [
+  "pyarrow>=18.0.0",
+  "zstandard>=0.22.0",
+]
+
+[project.optional-dependencies]
+sql = ["datafusion>=44.0.0"]
+
+[project.scripts]
+orca-hub = "orca_layerfs.cli:main"
+layerfs-arrow = "orca_layerfs.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Mola-maker/orca-layerfs"
+Repository = "https://github.com/Mola-maker/orca-layerfs"
+
+[tool.setuptools.packages.find]
+where = ["src"]

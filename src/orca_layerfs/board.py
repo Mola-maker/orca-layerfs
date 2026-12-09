@@ -180,6 +180,7 @@ class ArrowTaskBoard:
         from_branch: str,
         tasks: list[dict[str, Any]],
         mode: str = "auto",
+        orchestrator_cfg: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Register a DAG team plan on the Arrow Task Board."""
         waves = compute_waves(tasks)
@@ -205,6 +206,7 @@ class ArrowTaskBoard:
                 "claimed_by": "",
                 "commit_id": "",
                 "summary": "",
+                "idle_since_ms": 0,
                 "updated_at_ms": now,
                 "last_cursor": 0,
             })
@@ -215,7 +217,7 @@ class ArrowTaskBoard:
             cur = st["cursor"]
             for t in normalized:
                 t["last_cursor"] = cur
-            team_obj = {
+            team_obj: dict[str, Any] = {
                 "team_id": team_id,
                 "goal": goal,
                 "project": project,
@@ -226,6 +228,8 @@ class ArrowTaskBoard:
                 "cursor": cur,
                 "tasks": normalized,
             }
+            if orchestrator_cfg is not None:
+                team_obj["orchestrator"] = dict(orchestrator_cfg)
             st["teams"][team_id] = team_obj
             self._write_state_unlocked(st)
             self._log_event_unlocked(cur, team_id, "*", "plan_created", "coordinator", team_obj["status"], detail=goal)
@@ -287,11 +291,15 @@ class ArrowTaskBoard:
                         ],
                     }
 
-            if task["status"] not in ("ready", "pending"):
+            if task["status"] != "ready":
                 return {
                     "ok": False,
                     "held": True,
-                    "reason": f"task already {task['status']} by {task.get('claimed_by') or 'another agent'}",
+                    "reason": (
+                        "dependencies_not_satisfied"
+                        if task["status"] == "pending"
+                        else f"task already {task['status']} by {task.get('claimed_by') or 'another agent'}"
+                    ),
                     "current_cursor": cur,
                 }
 
@@ -327,6 +335,18 @@ class ArrowTaskBoard:
             if not task:
                 return {"ok": False, "error": f"task not found: {team_id}/{task_id}"}
 
+            new_status = "failed" if failed else "done"
+            # Idempotent repeat completion on an already-terminal task (checked BEFORE stale cursor!)
+            if task["status"] in ("done", "failed"):
+                return {
+                    "ok": True,
+                    "idempotent": True,
+                    "cursor": cur,
+                    "task": task,
+                    "newly_ready": [],
+                    "team_status": team["status"],
+                }
+
             if seen_cursor is not None and seen_cursor < task.get("last_cursor", 0):
                 return {
                     "ok": False,
@@ -338,7 +358,6 @@ class ArrowTaskBoard:
 
             st["cursor"] = cur + 1
             new_cur = st["cursor"]
-            new_status = "failed" if failed else "done"
             task["status"] = new_status
             task["summary"] = summary
             if commit_id:
@@ -359,7 +378,7 @@ class ArrowTaskBoard:
                         newly_ready.append(t)
 
             if all(t["status"] in ("done", "failed") for t in team["tasks"]):
-                team["status"] = "completed"
+                team["status"] = "failed" if any(t["status"] == "failed" for t in team["tasks"]) else "completed"
             team["cursor"] = new_cur
             self._write_state_unlocked(st)
             self._log_event_unlocked(new_cur, team_id, task_id, new_status, actor, new_status, commit_id=commit_id, detail=summary)
@@ -370,6 +389,56 @@ class ArrowTaskBoard:
                 "newly_ready": newly_ready,
                 "team_status": team["status"],
             }
+
+    def update_task_idle(self, team_id: str, task_id: str, idle_since_ms: int) -> None:
+        """Persist idle_since_ms only when transitioning between active and idle (avoids extra disk writes)."""
+        with self._lock(exclusive=True):
+            st = self._read_state_unlocked()
+            team = st["teams"].get(team_id)
+            if not team:
+                return
+            task = next((t for t in team["tasks"] if t["task_id"] == task_id), None)
+            if not task:
+                return
+            if int(task.get("idle_since_ms") or 0) == int(idle_since_ms):
+                return
+            task["idle_since_ms"] = int(idle_since_ms)
+            self._write_state_unlocked(st)
+
+    def update_team_report(
+        self,
+        team_id: str,
+        report: dict[str, Any],
+        status: str | None = None,
+        orchestrator_patch: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Attach a synthesized orchestrator report & next-step actions to a team."""
+        with self._lock(exclusive=True):
+            st = self._read_state_unlocked()
+            team = st["teams"].get(team_id)
+            if not team:
+                raise KeyError(f"team not found: {team_id}")
+            st["cursor"] = int(st.get("cursor", 0)) + 1
+            cur = st["cursor"]
+            team["report"] = report
+            if status:
+                team["status"] = status
+            if orchestrator_patch:
+                orch = dict(team.get("orchestrator") or {})
+                orch.update(orchestrator_patch)
+                team["orchestrator"] = orch
+            team["cursor"] = cur
+            self._write_state_unlocked(st)
+            self._log_event_unlocked(
+                cur,
+                team_id,
+                "*",
+                "report_ready",
+                "orchestrator",
+                team["status"],
+                detail=str(report.get("headline", ""))[:240],
+            )
+            return team
 
     def get_team(self, team_id: str) -> dict[str, Any] | None:
         st = self._read_state_unlocked()

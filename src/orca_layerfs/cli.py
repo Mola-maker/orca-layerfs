@@ -95,6 +95,43 @@ def main(argv: list[str] | None = None) -> int:
     p_disp.add_argument("--plan-only", action="store_true", help="Create DAG plan on board without launching yet")
     p_disp.add_argument("--cwd", default="")
 
+    # Closed-loop Orchestrator Mode & Converge (`orca.converge.v1`)
+    p_orch = sub.add_parser("orchestrate", help="Closed-loop Orchestrator mode: dispatch swarm, watch completion, synthesize feedback & next actions")
+    p_orch.add_argument("--goal", required=True)
+    p_orch.add_argument("--agents", default="auto", help="Comma-separated agents or 'auto'")
+    p_orch.add_argument("--project", default=default_project)
+    p_orch.add_argument("--from", dest="from_branch", default="main")
+    p_orch.add_argument("--lead", default="", help="Optional Lead Agent key (auto|kimi|pi|agy|none) to wake on completion")
+    p_orch.add_argument("--auto-merge", action="store_true", help="Auto smart-publish clean/disjoint branches on completion")
+    p_orch.add_argument("--verify-cmd", default="", help="Optional shell command to run after swarm completes")
+    p_orch.add_argument("--plan-only", action="store_true")
+    p_orch.add_argument("--watch", action="store_true", help="Stay attached until all tasks finish and print report")
+    p_orch.add_argument("--cwd", default="")
+
+    p_conv = sub.add_parser("converge", help="orca.converge.v1: inspect terminal team feedback/conflicts, --apply clean merge, or --continue next session")
+    p_conv.add_argument("team_id", nargs="?", default=default_team)
+    p_conv.add_argument("--apply", action="store_true", help="Smart-publish clean/disjoint worktrees to main (refuses on conflict/failure)")
+    p_conv.add_argument("--continue", dest="continue_session", action="store_true", help="Continue next session using backend next_action.prompt")
+    p_conv.add_argument("--prompt", default="", help="Optional override prompt for --continue")
+
+    p_sup = sub.add_parser("supervise", help="Run 1 supervisor tick (or --watch) for active orchestrated teams")
+    p_sup.add_argument("team_id", nargs="?", default="")
+    p_sup.add_argument("--watch", action="store_true")
+    p_sup.add_argument("--interval", type=float, default=4.0)
+
+    p_rep = sub.add_parser("report", help="Show Orchestrator synthesis report & recommended next actions")
+    p_rep.add_argument("team_id", nargs="?", default=default_team)
+    p_rep.add_argument("--json", action="store_true")
+
+    p_mt = sub.add_parser("merge-team", help="Smart-publish all completed branches of a team onto main")
+    p_mt.add_argument("team_id")
+    p_mt.add_argument("--force", action="store_true")
+
+    p_rt = sub.add_parser("review-team", help="Spawn a Lead Agent with the team's full synthesis report to review & drive Round 2")
+    p_rt.add_argument("team_id")
+    p_rt.add_argument("--agent", default="auto")
+    p_rt.add_argument("--prompt", default="")
+
     # DAG Task Board controls
     p_board = sub.add_parser("board", help="Show active DAG Task Board and seen_cursor")
     p_board.add_argument("--team", default=default_team, help="Team id (defaults to ORCA_TEAM)")
@@ -381,6 +418,47 @@ def main(argv: list[str] | None = None) -> int:
                 planner=args.planner,
                 plan_only=args.plan_only,
             ))
+        elif args.cmd == "orchestrate":
+            _out(orca.orchestrate(
+                goal=args.goal,
+                agents=args.agents.split(","),
+                project=args.project,
+                from_branch=args.from_branch,
+                cwd=args.cwd,
+                plan_only=args.plan_only,
+                lead_agent=args.lead,
+                auto_merge=args.auto_merge,
+                verify_cmd=args.verify_cmd,
+                watch=args.watch,
+            ))
+        elif args.cmd == "converge":
+            tid = args.team_id
+            if not tid:
+                active = orca.board.fast_summary(limit_teams=1).get("active_team")
+                tid = active["team_id"] if active else ""
+            res = orca.converge(
+                tid,
+                apply=args.apply,
+                continue_session=args.continue_session,
+                prompt=args.prompt,
+            )
+            _out(res)
+            return 0 if res.get("ok") else 1
+        elif args.cmd == "supervise":
+            _out(orca.supervise(team_id=args.team_id, watch=args.watch, interval_s=args.interval))
+        elif args.cmd == "report":
+            from .supervisor import render_team_report
+            rep = orca.team_report(args.team_id)
+            if args.json or not rep.get("ok"):
+                _out(rep)
+            else:
+                print(render_team_report(rep))
+        elif args.cmd == "merge-team":
+            res = orca.merge_team(args.team_id, force=args.force)
+            _out(res)
+            return 0 if res.get("ok") else 1
+        elif args.cmd == "review-team":
+            _out(orca.review_team(args.team_id, agent=args.agent, prompt=args.prompt))
         elif args.cmd == "board":
             _out(orca.board.get_team(args.team) if args.team else orca.board.fast_summary())
         elif args.cmd == "start-team":

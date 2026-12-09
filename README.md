@@ -4,7 +4,7 @@
 >
 > 面向手机端 Omalauncher / Arch Linux ARM proot 环境打造的高性能多 Agent 编排中心、Apache Arrow + DataFusion 55 分层文件系统与像素风桌面看板（无需 FUSE / Docker / systemd）。
 
-[![Tests](https://img.shields.io/badge/tests-28%2F28%20passing-4ade80?style=flat-square)](#verification--testing)
+[![Tests](https://img.shields.io/badge/tests-44%2F44%20passing-4ade80?style=flat-square)](#verification--testing)
 [![Apache Arrow](https://img.shields.io/badge/Apache%20Arrow-26.0.1-38bdf8?style=flat-square)](#measured-mobile-arm64-benchmarks)
 [![Apache DataFusion](https://img.shields.io/badge/Apache%20DataFusion-55.0.0-8b5cf6?style=flat-square)](#measured-mobile-arm64-benchmarks)
 [![Omalauncher OWL](https://img.shields.io/badge/Omalauncher-OWL%20v29-f59e0b?style=flat-square)](#pixel-art-omalauncher-widget-72-orcaowl)
@@ -44,7 +44,9 @@
 
 ## Highlights · 核心特性
 
-- **Unified Multi-Agent Entry (`+ GO` Composer)** — Dispatch a single goal across up to 9 coding agents (`Claude`, `Codex`, `Kimi`, `Antigravity`, `OpenCode`, `Cursor`, `Pi`, `MiniMax`, `Grok`) in parallel isolated LayerFS worktrees, while preserving Orca slash commands (`/plan`, `/boost`, `/grill-me`, `/review`, `/test`, `/handoff`, `/revert`, `/publish`) and local `SKILL.md` directives (`/skill:<name>`).
+- **Closed-Loop Orchestrator Mode & `orca.converge.v1` (`v0.8`)** — `SwarmSupervisor` (`supervisor.py`) watches active orchestrated teams with **zero extra Android-15 background processes** (`hud()` passive ticks + `orca-hub supervise [--watch]`), auto-detects idle/exited workers, checkpoints LayerFS branches, runs Conflict Radar, posts `kind="converge"` feedback to the Arrow Bus + Android notification (`omalauncher notify`), and powers the 5th **`SYNC`** tab with clean-gated `CONVERGE` (`--apply`), `SYNC + NEXT` (`--apply --continue`), `BRANCH NEXT` (`--continue`), and `LEAD REVIEW`.
+- **Original Theme-Adaptive Pixel Ocean-Squad Mascots (`v0.8`)** — 100% original pixel-art ocean creatures (Orca, Reef Crab, Sea Turtle, Jellyfish, Sea Star, Octopus, Diving Penguin, Pufferfish, Seahorse, Lantern Anglerfish) rendered purely with Omalauncher theme palette variables (`accent/green/cyan/purple/blue/yellow/bright_magenta`), zero third-party logos, and dedicated `converge_done` / `converge_conflict` / `converge_failed` animations.
+- **Unified Multi-Agent Entry (`+ GO` Composer)** — Dispatch a single goal in **`ORCHESTRATOR`**, **`DISPATCH`**, or **`FAN-OUT`** mode across up to 9 coding agents (`Claude`, `Codex`, `Kimi`, `Antigravity`, `OpenCode`, `Cursor`, `Pi`, `MiniMax`, `Grok`) in parallel isolated LayerFS worktrees, while preserving Orca slash commands (`/plan`, `/boost`, `/grill-me`, `/review`, `/test`, `/handoff`, `/revert`, `/publish`) and local `SKILL.md` directives (`/skill:<name>`).
 - **Orca BYOS + BYOK Subscription Preflight** — Mirrors `stablyai/orca` account readiness: automatically distinguishes active CLI subscriptions (`SUB OK`), environment API keys (`API KEY`), and unsubscribed tools (`NO SUB · LOGIN`). Unsubscribed agents are safely skipped with 1-tap terminal login rather than spawning dead auth panes.
 - **Agent-Spawns-Agent & Proactive Arrow IPC Bus** — Running agents can query subscribed teammates (`orca-hub agents` / `orca_list_agents`), proactively spawn child workers on forked worktrees (`orca-hub worker-start` / `orca_worker_start`), and exchange direct messages, commits, and `--poke` bracketed-paste wakeups over a **16-shard lock-free schemaless (`ORCABM1`) cached-fd Arrow IPC bus** (`4,000+ posts/s`, `7.0 ms` tail read, Parquet `team_id` pushdown).
 - **Apache Arrow 26 + DataFusion 55 + O(1) Commit WAL + Delta/Dict-ZSTD Storage** — Zero-copy `mmap` Feather manifests, **O(1) append-only Arrow IPC commit ledger (`ledger.arrowlog`) with torn-tail crash recovery**, auto-trained **32 KiB corpus ZSTD dictionary (`ORCADIC1`)**, **64-byte block-aligned delta packfiles (`ORCADLT1`, 26.7× smaller than plain ZSTD on 1% edits)**, **128 MiB bounded ARM64 LRU memory cache** (`0.266 µs/hit`), **Apache DataFusion 55 vectorized SQL**, and **sub-6 ms columnar Trigram + 64-bit Bloom search**.
@@ -140,6 +142,17 @@ The v0.4–v0.6 algorithms were empirically researched and benchmarked directly 
 
 ## Quick Install & Usage
 
+### Standard Python Package (`pyproject.toml`, Recommended)
+
+```bash
+pacman -S --needed tmux python-pyarrow python-zstandard
+pipx install git+https://github.com/Mola-maker/orca-layerfs.git
+# Optional Apache DataFusion 55 SQL extra:
+# pip install --user --break-system-packages "orca-layerfs[sql] @ git+https://github.com/Mola-maker/orca-layerfs.git"
+```
+
+### Local Editable Checkout
+
 ```bash
 git clone https://github.com/Mola-maker/orca-layerfs.git ~/orca-layerfs
 cd ~/orca-layerfs
@@ -158,7 +171,15 @@ orca-hub login kimi                         # official interactive login flow
 # 2. Import a repository into the Arrow + ZSTD-Dict/Delta store
 orca-hub init myproj /path/to/repo
 
-# 3. Auto-decompose a goal (preserves /plan, /boost, /skill:<name>, auto-skips unsubscribed agents)
+# 3. Closed-loop Orchestrator mode & `orca.converge.v1` (feedback, clean --apply & --continue)
+orca-hub orchestrate --goal "/boost optimize storage" --agents auto --project myproj
+orca-hub converge <team_id>                     # read-only feedback, conflicts & next_action
+orca-hub converge <team_id> --apply             # clean-only smart-publish to main (never forces)
+orca-hub converge <team_id> --apply --continue  # merge cleanly & launch next session on main
+orca-hub report <team_id>                       # human-readable synthesis report & next actions
+orca-hub review-team <team_id> --agent auto     # wake a Lead Agent to review & plan Round 2
+
+# 4. Auto-decompose a goal (preserves /plan, /boost, /skill:<name>, auto-skips unsubscribed agents)
 orca-hub dispatch --goal "/boost /skill:code-review optimize storage" --agents auto --project myproj
 
 # 4. Agent-spawns-agent worker orchestration (auto-forks worktree + parent DM callback)
@@ -191,9 +212,10 @@ orca-hub search "ArrowMessageBus"
 orca-hub sql "SELECT branch, COUNT(*) AS commits, SUM(added) AS added FROM commits GROUP BY branch"
 ```
 
-### Unified 27-Tool MCP Server (`orca-hub mcp`)
+### Unified 31-Tool MCP Server (`orca-hub mcp`)
 
 Automatically injected into each isolated agent session's config directory without touching user credentials:
+- **Orchestrator & Converge**: `orca_orchestrate`, `orca_converge`, `orca_team_report`, `orca_merge_team`
 - **LayerFS & Maintenance**: `layerfs_status`, `layerfs_diff`, `layerfs_checkpoint`, `layerfs_publish`, `layerfs_smart_publish`, `layerfs_conflict_radar`, `layerfs_health`, `layerfs_gc`, `layerfs_cache_stats`
 - **Orchestration & BYOS**: `orca_list_agents`, `orca_worker_start`, `orca_reap`, `orca_history_view`, `orca_work_from`
 - **DAG Board (Cumora freshness gate)**: `orca_board_list`, `orca_board_claim`, `orca_board_complete`
@@ -208,7 +230,7 @@ Automatically injected into each isolated agent session's config directory witho
 python3 -m unittest discover -s tests -v
 ```
 
-All **28 / 28 tests** (`tests/test_engine.py` + `tests/test_layerfs_full.py`) pass in `~1.5s`, covering:
+All **44 / 44 tests** (`tests/test_engine.py` + `tests/test_layerfs_full.py` + `tests/test_tmux_host.py`) pass in `~2.5s`, covering:
 - LayerFS `init` (binary/empty/executable modes, dedup, `SKIP_NAMES`, symlinks, store reload)
 - O(1) append-only Arrow IPC commit WAL (`ledger.arrowlog`) with legacy Parquet upgrade & torn-tail crash recovery
 - `fork` (from branch & arbitrary mid-branch commit prefix) & incremental `materialize`

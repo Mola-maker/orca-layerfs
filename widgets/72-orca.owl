@@ -8,8 +8,8 @@ widget "orca hub" {
 
   meta {
     owl: 29
-    description: "Pixel-art Orca × LayerFS-Arrow multi-agent command center with animated brand mascots"
-    version: "1.0.0"
+    description: "Pixel-art Orca × LayerFS-Arrow multi-agent command center with original ocean-squad mascots"
+    version: "1.1.0"
     license: "MIT"
     category: "dev"
   }
@@ -21,8 +21,10 @@ widget "orca hub" {
   source modes = android.modes
 
   state tab = "sessions"
-  state launchMode = "dispatch" persist
+  state launchMode = "orchestrator" persist
   state runStyle = "auto" persist
+  state orchAutoMerge = false persist
+  state orchLeadReview = false persist
   state showSkills = false
   state picked = ["agy", "kimi", "mcode", "grok"] persist
   state selProject = "" persist
@@ -52,6 +54,18 @@ widget "orca hub" {
   let board = h.board ?? {}
   let activeTeam = board.active_team
   let boardTasks = activeTeam != null ? (activeTeam.tasks ?? []) : []
+  let convergeMsg = activeTeam != null ? find(busMsgs, m => m.kind == "converge" && m.team_id == activeTeam.team_id) : null
+  let cv = h.converge ?? {}
+  let cvReady = activeTeam != null && cv.contract == "orca.converge.v1" && cv.team_id == activeTeam.team_id
+  let teamTerminal = activeTeam != null && (activeTeam.status == "completed" || activeTeam.status == "merged" || activeTeam.status == "reviewing" || activeTeam.status == "failed" || convergeMsg != null || (cvReady && cv.terminal == true))
+  let cvTasks = cvReady ? (cv.tasks ?? []) : []
+  let cvConflicts = cvReady ? (cv.conflicts ?? []) : []
+  let cvNext = cvReady ? (cv.next_action ?? {}) : {}
+  let cvResume = cvReady ? (cvNext.resume ?? []) : []
+  let cvFailed = cvReady ? (cv.team_status == "failed" || cvNext.kind == "review_failures") : (activeTeam != null && activeTeam.status == "failed")
+  let cvCanPublish = cvReady && cv.publish_allowed == true && !cvFailed && len(cvConflicts) == 0
+  let cvFeedback = cvReady ? (cv.feedback ?? "") : (convergeMsg != null ? (convergeMsg.body ?? "") : "")
+  let cvAnim = len(cvConflicts) > 0 ? "converge_conflict" : cvFailed ? "converge_failed" : "converge_done"
   let graph = h.graph ?? {}
   let graphLanes = graph.lanes ?? []
   let activeLane = find(graphLanes, l => l.branch == selBranch) ?? (len(graphLanes) > 1 ? graphLanes[1] : first(graphLanes))
@@ -71,7 +85,8 @@ widget "orca hub" {
   // Smooth pixel animation: higher fps when agents are working, battery-saving when idle
   fps: modes.saver ? 4 : (workingCnt + askCnt > 0 ? 10 : 6)
 
-  // ---- Brand Pixel-Art Mascots (10x10 / 12x8) --------------------------------
+  // ---- Original Pixel-Art Deep-Sea Ocean Squad Mascots (10x10 / 12x8) -------
+  // 100% original characters using Omalauncher theme palette colors (no 3rd-party logos)
   let orcaArt = [
     ".....kk.....",
     "....kkk.....",
@@ -83,206 +98,189 @@ widget "orca hub" {
     "............"
   ]
 
-  // Claude: Terracotta pixel spark-crab
-  let claudeArt = [
-    "c........c",
-    "cc..cc..cc",
-    ".cccccccc.",
-    ".ccllllcc.",
-    "cclklklkcc",
-    "ccllllllcc",
-    ".cccccccc.",
-    "..c.cc.c..",
-    ".c..cc..c.",
+  // Reef Crab: pixel claws + dome shell
+  let crabArt = [
+    "aa......aa",
+    "a.a....a.a",
+    ".a.aaaa.a.",
+    "..aallaa..",
+    ".aalwlaaa.",
+    ".aakllkaa.",
+    "..aaaaaa..",
+    ".a.a..a.a.",
+    "a..a..a..a",
     ".........."
   ]
 
-  // Codex: Emerald pixel hexagon bot
-  let codexArt = [
-    "...eeee...",
-    ".eemmmmee.",
-    "eemmmmmmee",
-    "emkmmmmkme",
-    "emmmwwmmme",
-    "emmmwwmmme",
-    "eemmmmmmee",
-    ".eemmmmee.",
-    "...e..e...",
-    ".........."
-  ]
-
-  // Kimi: Cosmic cyan pixel moon-cat
-  let kimiArt = [
-    ".b......b.",
-    ".bb....bb.",
-    ".bbbbbbbb.",
-    "bbssbbssbb",
-    "bbskssksbb",
-    "bbssssssbb",
-    ".bbssssbb.",
-    "..bbbbbb..",
-    "...b..b...",
-    ".........."
-  ]
-
-  // Antigravity: Violet-cyan floating winged crystal orb
-  let agyArt = [
-    "....cc....",
-    "...cwwc...",
-    "v.cvvvvc.v",
-    "vvvkvvkvvv",
-    "vvcvvvvcvv",
-    ".vvccccvv.",
-    "..vvvvvv..",
-    "...vccv...",
-    "....cc....",
-    ".........."
-  ]
-
-  // OpenCode: Matrix green pixel terminal buddy
-  let opencodeArt = [
+  // Sea Turtle: armored pixel shell + flippers
+  let turtleArt = [
+    "....gg....",
+    "...gkkg...",
+    ".g.gggg.g.",
+    "ggbggggbgg",
+    ".gbgbbgbg.",
     ".gggggggg.",
-    "gddddddddg",
-    "gdgddddgdg",
-    "gddgddgdgg",
-    "gdgddddgdg",
-    "gddddgggdg",
-    "gddddddddg",
-    ".gggggggg.",
+    "..gbbbbg..",
+    ".gg....gg.",
     "..g....g..",
     ".........."
   ]
 
-  // Cursor: Silver-blue isometric 3D pixel cube-pointer
-  let cursorArt = [
-    "....ww....",
-    "..wwwwww..",
-    ".wwssssww.",
-    "wssbwwbssw",
-    "wsbbkkbbss",
-    "wsbbbbbbss",
-    ".sbbbbbbw.",
-    "..sbbbbw..",
-    "....bb....",
+  // Deep-Sea Jellyfish: translucent dome + trailing tentacles
+  let jellyArt = [
+    "...cccc...",
+    ".ccwwwwcc.",
+    "ccwccccwcc",
+    "cckcccckcc",
+    "cccccccccc",
+    ".c.c..c.c.",
+    "c..c..c..c",
+    ".c..cc..c.",
+    "c...c....c",
     ".........."
   ]
 
-  // Pi: Warm amber pixel pi-slime bot
-  let piBotArt = [
+  // Sea Star: 5-point pixel starfish navigator
+  let starArt = [
+    "....pp....",
+    "....pp....",
+    ".ppplllpp.",
+    "..plklkp..",
+    "...pllp...",
+    "..ppwwpp..",
+    ".ppp..ppp.",
+    "pp......pp",
+    "p........p",
+    ".........."
+  ]
+
+  // Pixel Octopus: round mantle + curled tentacles
+  let octoArt = [
+    "...gggg...",
+    "..gllllg..",
+    ".gllllllg.",
+    ".glkllklg.",
+    ".gllllllg.",
+    "..gggggg..",
+    ".g.g..g.g.",
+    "g..g..g..g",
+    ".g.g..g.g.",
+    ".........."
+  ]
+
+  // Diving Penguin: sleek pixel tuxedo diver
+  let penguinArt = [
+    "...bbbb...",
+    "..bbbbbb..",
+    ".bbwbbwbb.",
+    ".bbkbbkbb.",
+    ".bbbyybbb.",
+    ".bbwwwwbb.",
+    "bbbwwwwbbb",
+    "..bwwwwb..",
+    "..yy..yy..",
+    ".........."
+  ]
+
+  // Spiky Pufferfish: round spiky verifier
+  let pufferArt = [
+    "..y.yy.y..",
+    ".yyyyyyyy.",
+    "yyyllllyyy",
+    "yyklwwlkyy",
+    "yyyllllyyy",
+    "yyywwwwyyy",
+    ".yyyyyyyy.",
+    "..y.yy.y..",
     "..........",
-    ".oooooooo.",
-    "ooyyyyyyoo",
-    "oooyyyyooo",
-    "..oykkyo..",
-    "..oyyyyo..",
-    "..oo..oo..",
-    ".oo...oo..",
-    ".o.....o..",
     ".........."
   ]
 
-  // MiniMax: Magenta-coral pixel wave-fox
-  let mcodeArt = [
-    "m........m",
-    "mm......mm",
-    "mmm....mmm",
-    "mmppppppmm",
-    "mpkppppkpm",
-    "mppwwwwppm",
-    ".mmppppmm.",
-    "..mmmmmm..",
-    "...m..m...",
+  // Pixel Seahorse: curled-tail scout
+  let seahorseArt = [
+    "....mm....",
+    "...mllm...",
+    "..mklmmm..",
+    ".mmllmm...",
+    "...mllm...",
+    "..mllllm..",
+    "...mllmm..",
+    "....mmm...",
+    "...mm.m...",
+    "....mm...."
+  ]
+
+  // Lantern Anglerfish: glowing deep-sea lure
+  let anglerArt = [
+    ".....yy...",
+    "....y..y..",
+    "...p......",
+    "..pppppp..",
+    ".ppplllpp.",
+    "ppklppwppp",
+    "ppplwwwwpp",
+    ".pppppppp.",
+    "..pp..pp..",
     ".........."
   ]
 
-  // Grok: Obsidian-gold pixel eclipse ring
-  let grokArt = [
-    "...yyyy...",
-    ".yyddddyy.",
-    "yddddddddy",
-    "ydkddddkdy",
-    "ydddwwdddy",
-    "yddddddddy",
-    ".yyddddyy.",
-    "...yyyy...",
-    "..........",
-    ".........."
-  ]
-
-  // Shell: Classic pixel terminal buddy
-  let shellArt = [
-    ".ssssssss.",
-    "sdddddddds",
-    "sdgdddddds",
-    "sddgddddds",
-    "sdgddggdds",
-    "sdddddddds",
+  // Deep-Sea Diver Helmet: raw shell buddy
+  let diverArt = [
+    "...ssss...",
+    "..sdddds..",
+    ".sdccccds.",
+    ".sdcwwcds.",
+    ".sdccccds.",
+    "..sdddds..",
     ".ssssssss.",
     "..s....s..",
     "..........",
     ".........."
   ]
 
-  let mascotPal = {
-    k: #111322,
-    w: #f8fafc,
-    c: #d97757,
-    l: #f2a689,
-    e: #10a37f,
-    m: #6ee7b7,
-    b: #38bdf8,
-    s: #94a3b8,
-    v: #8b5cf6,
-    g: #4ade80,
-    d: #161b2e,
-    o: #f59e0b,
-    y: #facc15,
-    p: #f472b6
-  }
-
-  let claudePal = { c: #d97757, l: #f2a689, k: #111322 }
-  let codexPal = { e: #10a37f, m: #6ee7b7, w: #ecfdf5, k: #0b1f1a }
-  let kimiPal = { b: #38bdf8, s: #e0f2fe, k: #0c1929 }
-  let agyPal = { v: #8b5cf6, c: #38bdf8, w: #f5f3ff, k: #140f2d }
-  let opencodePal = { g: #4ade80, d: #0f172a }
-  let cursorPal = { w: #f8fafc, s: #cbd5e1, b: #60a5fa, k: #0f172a }
-  let piPal = { o: #f59e0b, y: #fde68a, k: #1c1406 }
-  let mcodePal = { m: #ec4899, p: #f9a8d4, w: #fff1f2, k: #2a0a1b }
-  let grokPal = { y: #facc15, d: #1e1b2e, w: #fefce8, k: #facc15 }
-  let shellPal = { s: #94a3b8, d: #0f172a, g: #4ade80 }
-  let orcaPal = { k: #1e293b, w: #f8fafc }
+  let crabPal = { a: accent, l: foreground, w: bright_foreground, k: background }
+  let turtlePal = { g: green, b: bright_green, k: background }
+  let jellyPal = { c: cyan, w: bright_cyan, k: background }
+  let starPal = { p: purple, l: bright_magenta, w: foreground, k: background }
+  let octoPal = { g: bright_green, l: cyan, k: background }
+  let penguinPal = { b: blue, w: foreground, y: yellow, k: background }
+  let pufferPal = { y: yellow, l: accent, w: foreground, k: background }
+  let seahorsePal = { m: bright_magenta, l: purple, k: background }
+  let anglerPal = { p: bright_blue, l: cyan, y: yellow, w: foreground, k: background }
+  let diverPal = { s: muted, d: surface, c: cyan, w: foreground }
+  let orcaPal = { k: surface, w: foreground }
 
   component AgentMascot(agentKey, status = "idle", boxSize = 36, phase = 0) {
     Canvas {
       size: boxSize
       let p = max(floor(boxSize / 12), 2)
-      let art = agentKey == "claude" ? claudeArt
-        : agentKey == "codex" ? codexArt
-        : agentKey == "kimi" ? kimiArt
-        : agentKey == "agy" ? agyArt
-        : agentKey == "opencode" ? opencodeArt
-        : agentKey == "cursor-agent" ? cursorArt
-        : agentKey == "pi" ? piBotArt
-        : agentKey == "mcode" ? mcodeArt
-        : agentKey == "grok" ? grokArt
+      let art = agentKey == "claude" ? crabArt
+        : agentKey == "codex" ? turtleArt
+        : agentKey == "kimi" ? jellyArt
+        : agentKey == "agy" ? starArt
+        : agentKey == "opencode" ? octoArt
+        : agentKey == "cursor-agent" ? penguinArt
+        : agentKey == "pi" ? pufferArt
+        : agentKey == "mcode" ? seahorseArt
+        : agentKey == "grok" ? anglerArt
         : agentKey == "orca" || agentKey == "coordinator" ? orcaArt
-        : shellArt
-      let pal = agentKey == "claude" ? claudePal
-        : agentKey == "codex" ? codexPal
-        : agentKey == "kimi" ? kimiPal
-        : agentKey == "agy" ? agyPal
-        : agentKey == "opencode" ? opencodePal
-        : agentKey == "cursor-agent" ? cursorPal
-        : agentKey == "pi" ? piPal
-        : agentKey == "mcode" ? mcodePal
-        : agentKey == "grok" ? grokPal
+        : diverArt
+      let pal = agentKey == "claude" ? crabPal
+        : agentKey == "codex" ? turtlePal
+        : agentKey == "kimi" ? jellyPal
+        : agentKey == "agy" ? starPal
+        : agentKey == "opencode" ? octoPal
+        : agentKey == "cursor-agent" ? penguinPal
+        : agentKey == "pi" ? pufferPal
+        : agentKey == "mcode" ? seahorsePal
+        : agentKey == "grok" ? anglerPal
         : agentKey == "orca" || agentKey == "coordinator" ? orcaPal
-        : shellPal
+        : diverPal
 
       // State-driven pixel bounce / levitation / jitter
       let bounce = status == "working" ? round(abs(sin(time * 7 + phase))) * -p
         : status == "needs_you" ? (floor(time * 5 + phase) % 2 == 0 ? -p : 0)
-        : status == "error" ? 0
+        : status == "error" || status == "converge_done" || status == "converge_failed" || status == "converge_conflict" ? 0
         : (floor(time * 1.6 + phase) % 2) * (p / 2)
       let shakeX = status == "error" ? (floor(time * 10) % 2 == 0 ? -1 : 1) : 0
       let ox = floor((width - 10 * p) / 2) + shakeX
@@ -307,6 +305,16 @@ widget "orca hub" {
         rect(width - 2 * p - 1, 1, p * 2, p * 2, fill: red)
       } else if status == "done" {
         rect(width - 2 * p - 1, 1, p * 2, p * 2, fill: bright_green)
+      } else if status == "converge_done" {
+        rect(width - 3 * p - 1, 1, p * 3, p, fill: bright_green)
+        rect(width - 2 * p - 1, 2 * p, p * 2, p, fill: bright_green)
+      } else if status == "converge_conflict" {
+        rect(width - 2 * p - 1, 1, p, 3 * p, fill: yellow)
+        rect(width - 2 * p - 1, 5 * p, p, p, fill: yellow)
+      } else if status == "converge_failed" {
+        if floor(time * 1.4 + phase) % 2 == 0 {
+          rect(width - 2 * p - 1, 1, p * 2, p * 2, fill: red)
+        }
       }
     }
   }
@@ -504,8 +512,24 @@ widget "orca hub" {
         }
       }
 
-      // Live Arrow Bus Ticker (latest inter-agent message)
-      if latestMsg != null {
+      // Orchestrator Converge Ready Banner (when swarm completes)
+      if teamTerminal {
+        Box {
+          fill: width
+          padding: [5, 8]
+          background: alpha(len(cvConflicts) > 0 ? yellow : cvFailed ? red : green, 0.16)
+          border: 1
+          borderColor: alpha(len(cvConflicts) > 0 ? yellow : cvFailed ? red : green, 0.75)
+          radius: 0
+          onTap: { tab = "converge"; screen() }
+          Row {
+            gap: 6
+            align: center
+            Text { text: len(cvConflicts) > 0 ? "SYNC // CONFLICTS" : cvFailed ? "SYNC // FAILED" : "SYNC // TEAM COMPLETE"; font: pixelBold; fontSize: 8; color: len(cvConflicts) > 0 ? yellow : cvFailed ? red : green; weight: 1; maxLines: 1 }
+            Text { text: "TAP ->"; font: pixelBold; fontSize: 7; color: foreground; maxLines: 1 }
+          }
+        }
+      } else if latestMsg != null {
         Box {
           fill: width
           padding: [5, 8]
@@ -599,48 +623,58 @@ widget "orca hub" {
         gap: 10
         padding: [12, 12, 18, 12]
 
-        // Tab Switcher Bar (4 tabs)
+        // Tab Switcher Bar (5 tabs: RUN / SYNC / +GO / BUS / TREE)
         Row {
-          gap: 5
+          gap: 4
           Box {
             weight: 1
-            padding: [8, 3]
+            padding: [8, 2]
             background: tab == "sessions" ? accent : alpha(surface, 0.92)
             border: 1
             borderColor: tab == "sessions" ? bright_foreground : border
             radius: 0
             onTap: tab = "sessions"
-            Text { text: "RUN (${totalCnt})"; font: pixelBold; fontSize: 8; color: tab == "sessions" ? background : foreground; align: center; maxLines: 1 }
+            Text { text: "RUN(${totalCnt})"; font: pixelBold; fontSize: 7; color: tab == "sessions" ? background : foreground; align: center; maxLines: 1 }
           }
           Box {
             weight: 1
-            padding: [8, 3]
+            padding: [8, 2]
+            background: tab == "converge" ? accent : alpha(surface, 0.92)
+            border: 1
+            borderColor: tab == "converge" ? bright_foreground : teamTerminal ? (len(cvConflicts) > 0 ? yellow : cvFailed ? red : green) : border
+            radius: 0
+            onTap: tab = "converge"
+            Text { text: teamTerminal ? "SYNC!" : "SYNC"; font: pixelBold; fontSize: 7; color: tab == "converge" ? background : teamTerminal ? (len(cvConflicts) > 0 ? yellow : cvFailed ? red : green) : foreground; align: center; maxLines: 1 }
+          }
+          Box {
+            weight: 1
+            padding: [8, 2]
             background: tab == "launch" ? accent : alpha(surface, 0.92)
             border: 1
             borderColor: tab == "launch" ? bright_foreground : border
             radius: 0
             onTap: tab = "launch"
-            Text { text: "+ GO"; font: pixelBold; fontSize: 8; color: tab == "launch" ? background : foreground; align: center; maxLines: 1 }
+            Text { text: "+ GO"; font: pixelBold; fontSize: 7; color: tab == "launch" ? background : foreground; align: center; maxLines: 1 }
           }
           Box {
             weight: 1
-            padding: [8, 3]
+            padding: [8, 2]
             background: tab == "bus" ? accent : alpha(surface, 0.92)
             border: 1
             borderColor: tab == "bus" ? bright_foreground : border
             radius: 0
             onTap: tab = "bus"
-            Text { text: "BUS (${busCnt})"; font: pixelBold; fontSize: 8; color: tab == "bus" ? background : bright_magenta; align: center; maxLines: 1 }
+            Text { text: "BUS(${busCnt})"; font: pixelBold; fontSize: 7; color: tab == "bus" ? background : bright_magenta; align: center; maxLines: 1 }
           }
           Box {
             weight: 1
-            padding: [8, 3]
+            padding: [8, 2]
             background: tab == "layerfs" ? accent : alpha(surface, 0.92)
             border: 1
             borderColor: tab == "layerfs" ? bright_foreground : border
             radius: 0
             onTap: tab = "layerfs"
-            Text { text: "TREE (${len(graphLanes)})"; font: pixelBold; fontSize: 8; color: tab == "layerfs" ? background : bright_blue; align: center; maxLines: 1 }
+            Text { text: "TREE"; font: pixelBold; fontSize: 7; color: tab == "layerfs" ? background : bright_blue; align: center; maxLines: 1 }
           }
         }
 
@@ -903,14 +937,267 @@ widget "orca hub" {
             }
           }
 
-          // ==================== TAB 2: UNIFIED DISPATCH / FAN-OUT ====================
+          // ==================== TAB 2: CONVERGE / ORCHESTRATOR FEEDBACK ====================
+          else if tab == "converge" {
+            if activeTeam == null {
+              Box {
+                fill: width
+                padding: 22
+                background: alpha(surface, 0.92)
+                border: 1
+                borderColor: border
+                radius: 0
+                Column {
+                  gap: 10
+                  align: center
+                  AgentMascot { agentKey: "orca"; status: "idle"; boxSize: 48 }
+                  Text { text: "NO ORCHESTRATOR TEAM YET"; font: pixelBold; fontSize: 11; color: muted; align: center }
+                  Button { text: "launch orchestrator squad"; color: accent; onTap: tab = "launch" }
+                }
+              }
+            } else {
+              Box {
+                fill: width
+                padding: 12
+                background: alpha(surface, 0.96)
+                border: 2
+                borderColor: alpha(teamTerminal ? (len(cvConflicts) > 0 ? yellow : cvFailed ? red : green) : purple, 0.75)
+                radius: 0
+                Column {
+                  gap: 9
+                  Row {
+                    gap: 10
+                    align: center
+                    AgentMascot { agentKey: "orca"; status: teamTerminal ? cvAnim : "working"; boxSize: 48 }
+                    Column {
+                      weight: 1
+                      gap: 3
+                      Text { text: teamTerminal ? (len(cvConflicts) > 0 ? "CONVERGE // CONFLICTS" : cvFailed ? "CONVERGE // FAILED" : "CONVERGE // COMPLETE") : "ORCHESTRATOR // ACTIVE"; font: pixelBold; fontSize: 11; color: teamTerminal ? (len(cvConflicts) > 0 ? yellow : cvFailed ? red : green) : bright_magenta; maxLines: 1 }
+                      Text { text: "${activeTeam.team_id} // ${activeTeam.project ?? cv.project ?? "RAW"}"; font: mono; fontSize: 10; color: accent; maxLines: 1 }
+                      Text { text: activeTeam.goal ?? cv.goal ?? ""; font: mono; fontSize: 9; color: muted; maxLines: 2 }
+                    }
+                  }
+                  Canvas {
+                    fill: width
+                    height: 4
+                    rect(0, 0, width, 4, fill: alpha(teamTerminal ? (len(cvConflicts) > 0 ? yellow : cvFailed ? red : green) : purple, 0.5))
+                    if teamTerminal && cvFailed {
+                      let cw = floor(time * 1.4) % 2 == 0 ? width : width * 0.35
+                      rect(0, 0, cw, 4, fill: len(cvConflicts) > 0 ? yellow : red)
+                    }
+                  }
+                  Row {
+                    gap: 6
+                    Box {
+                      weight: 1; padding: [6, 3]; background: alpha(purple, 0.18); border: 1; borderColor: alpha(purple, 0.6); radius: 0
+                      onTap: { run("orca-hub supervise ${sh(activeTeam.team_id)}"); lastNotice = "Ran supervisor check for ${activeTeam.team_id}"; refresh() }
+                      Text { text: "CHECK / TICK"; font: pixelBold; fontSize: 7; color: bright_magenta; align: center }
+                    }
+                    Box {
+                      weight: 1; padding: [6, 3]; background: alpha(cyan, 0.16); border: 1; borderColor: alpha(cyan, 0.55); radius: 0
+                      onTap: terminal("orca-hub report ${sh(activeTeam.team_id)}; exec bash")
+                      Text { text: "FULL REPORT"; font: pixelBold; fontSize: 7; color: bright_cyan; align: center }
+                    }
+                    Box {
+                      weight: 1; padding: [6, 3]; background: alpha(green, 0.16); border: 1; borderColor: alpha(green, 0.55); radius: 0
+                      onTap: { run("orca-hub review-team ${sh(activeTeam.team_id)}"); lastNotice = "Spawned Lead Agent review for ${activeTeam.team_id}"; tab = "sessions"; refresh() }
+                      Text { text: "LEAD REVIEW"; font: pixelBold; fontSize: 7; color: green; align: center }
+                    }
+                  }
+                }
+              }
+
+              if !teamTerminal {
+                Box {
+                  fill: width
+                  padding: 10
+                  background: alpha(purple, 0.12)
+                  border: 1
+                  borderColor: alpha(purple, 0.55)
+                  radius: 0
+                  Column {
+                    gap: 5
+                    Text { text: "SQUAD IS SUPERVISED & RUNNING"; font: pixelBold; fontSize: 9; color: bright_magenta }
+                    Text { text: "When every task finishes (or settles idle), SwarmSupervisor auto-checkpoints branches, checks Conflict Radar, posts converge feedback & unlocks 1-tap merge/continue actions."; font: mono; fontSize: 10; color: foreground }
+                  }
+                }
+              } else {
+                Box {
+                  fill: width
+                  padding: 11
+                  background: alpha(len(cvConflicts) > 0 ? yellow : cvFailed ? red : green, 0.12)
+                  border: 1
+                  borderColor: alpha(len(cvConflicts) > 0 ? yellow : cvFailed ? red : green, 0.6)
+                  radius: 0
+                  Column {
+                    gap: 6
+                    Text { text: "TEAM FEEDBACK"; font: pixelBold; fontSize: 9; color: len(cvConflicts) > 0 ? yellow : cvFailed ? red : green }
+                    Text { text: cvFeedback != "" ? cvFeedback : "Tap CHECK / TICK above to synthesize orca.converge.v1 feedback."; font: mono; fontSize: 10; color: foreground }
+                  }
+                }
+
+                if cvReady {
+                  Box {
+                    fill: width
+                    padding: 11
+                    background: alpha(surface, 0.95)
+                    border: 1
+                    borderColor: accent
+                    radius: 0
+                    Column {
+                      gap: 8
+                      Row {
+                        align: center
+                        Text { text: "NEXT // ${upper(replace(cvNext.kind ?? "wait", "_", " "))}"; font: pixelBold; fontSize: 10; color: accent; weight: 1; maxLines: 1 }
+                        Text { text: cvCanPublish ? "CLEAN" : "NO MERGE"; font: pixelBold; fontSize: 7; color: cvCanPublish ? green : yellow; maxLines: 1 }
+                      }
+
+                      if cvCanPublish && cvNext.kind == "continue_session" {
+                        Grid {
+                          columns: 3
+                          gap: 5
+                          Box {
+                            padding: [8, 3]; background: alpha(green, 0.2); border: 1; borderColor: green; radius: 0
+                            onTap: { run("orca-hub converge ${sh(activeTeam.team_id)} --apply"); lastNotice = "Converged ${activeTeam.team_id} -> main"; refresh() }
+                            Text { text: "CONVERGE"; font: pixelBold; fontSize: 7; color: green; align: center; maxLines: 1 }
+                          }
+                          Box {
+                            padding: [8, 3]; background: green; radius: 0
+                            onTap: { run("orca-hub converge ${sh(activeTeam.team_id)} --apply --continue"); lastNotice = "Converged & started next session on main"; tab = "sessions"; refresh() }
+                            Text { text: "SYNC + NEXT"; font: pixelBold; fontSize: 7; color: background; align: center; maxLines: 1 }
+                          }
+                          Box {
+                            padding: [8, 3]; background: alpha(cyan, 0.18); border: 1; borderColor: cyan; radius: 0
+                            onTap: { run("orca-hub converge ${sh(activeTeam.team_id)} --continue"); lastNotice = "Continued next session on original branch"; tab = "sessions"; refresh() }
+                            Text { text: "BRANCH NEXT"; font: pixelBold; fontSize: 7; color: bright_cyan; align: center; maxLines: 1 }
+                          }
+                        }
+                      } else if cvCanPublish {
+                        Box {
+                          fill: width; padding: 10; background: green; radius: 0
+                          onTap: { run("orca-hub converge ${sh(activeTeam.team_id)} --apply"); lastNotice = "Converged ${activeTeam.team_id} -> main"; refresh() }
+                          Text { text: "[ CONVERGE CLEAN WORKTREES TO MAIN ]"; font: pixelBold; fontSize: 9; color: background; align: center; maxLines: 1 }
+                        }
+                      } else if cvNext.kind == "continue_session" {
+                        Box {
+                          fill: width; padding: 10; background: accent; radius: 0
+                          onTap: { run("orca-hub converge ${sh(activeTeam.team_id)} --continue"); lastNotice = "Continued next session on original branch"; tab = "sessions"; refresh() }
+                          Text { text: "[ CONTINUE SESSION — NO MERGE ]"; font: pixelBold; fontSize: 9; color: background; align: center; maxLines: 1 }
+                        }
+                      } else {
+                        Text { text: cvNext.kind == "wait" ? "WAITING FOR THE TEAM — NO ACTION YET" : "REVIEW FEEDBACK & RESUME A BRANCH BELOW — MERGE DISABLED"; font: pixelBold; fontSize: 8; color: cvNext.kind == "wait" ? muted : yellow; align: center }
+                      }
+                    }
+                  }
+                }
+              }
+
+              if len(cvReady ? cvTasks : boardTasks) > 0 {
+                Box {
+                  fill: width
+                  padding: 10
+                  background: alpha(surface, 0.93)
+                  border: 1
+                  borderColor: border
+                  radius: 0
+                  Column {
+                    gap: 8
+                    Text { text: "TASK RESULTS // ${len(cvReady ? cvTasks : boardTasks)}"; font: pixelBold; fontSize: 9; color: foreground }
+                    for tk in (cvReady ? cvTasks : boardTasks) key tk.task_id {
+                      Box {
+                        fill: width; padding: 8; background: alpha(background, 0.72); border: 1
+                        borderColor: alpha(tk.status == "failed" ? red : len(tk.conflicts ?? []) > 0 ? yellow : tk.status == "done" ? green : border, 0.65)
+                        radius: 0
+                        Column {
+                          gap: 4
+                          Row {
+                            gap: 6; align: center
+                            Text { text: "${tk.task_id} @${tk.agent} [${tk.role}]"; font: pixelBold; fontSize: 8; color: foreground; weight: 1; maxLines: 1 }
+                            Text { text: upper(tk.status ?? "WAIT"); font: pixelBold; fontSize: 7; color: tk.status == "failed" ? red : tk.status == "done" ? green : tk.status == "running" ? bright_cyan : yellow; maxLines: 1 }
+                          }
+                          Text { text: "${tk.branch} @${take(tk.commit_id ?? "", 10)} · W${tk.wave ?? 1}"; font: mono; fontSize: 8; color: accent; maxLines: 1 }
+                          if tk.summary != null && tk.summary != "" {
+                            Text { text: tk.summary; font: mono; fontSize: 9; color: muted; maxLines: 4 }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
+              if cvReady && len(cvConflicts) > 0 {
+                Box {
+                  fill: width; padding: 10; background: alpha(yellow, 0.12); border: 1; borderColor: yellow; radius: 0
+                  Column {
+                    gap: 7
+                    Text { text: "MERGE CONFLICTS // MANUAL REVIEW"; font: pixelBold; fontSize: 9; color: yellow }
+                    for cf in cvConflicts key "${cf.task_id}:${cf.branch}" {
+                      Column {
+                        gap: 2
+                        Text { text: "${cf.task_id} // ${cf.branch}"; font: pixelBold; fontSize: 8; color: foreground; maxLines: 1 }
+                        Text { text: join(cf.paths ?? [], ", "); font: mono; fontSize: 9; color: yellow }
+                      }
+                    }
+                  }
+                }
+              }
+
+              if cvReady && len(cvResume) > 0 {
+                Box {
+                  fill: width; padding: 10; background: alpha(surface, 0.94); border: 1; borderColor: alpha(cyan, 0.55); radius: 0
+                  Column {
+                    gap: 8
+                    Text { text: "RESUME ORIGINAL WORKTREES"; font: pixelBold; fontSize: 9; color: bright_cyan }
+                    for r in cvResume key "${r.branch}:${r.agent}" {
+                      Row {
+                        gap: 7; align: center
+                        AgentMascot { agentKey: r.agent; status: "idle"; boxSize: 28; phase: hash(r.branch) * 6 }
+                        Column {
+                          weight: 1; gap: 2
+                          Text { text: "@${r.agent} // ${r.branch}"; font: pixelBold; fontSize: 8; color: foreground; maxLines: 1 }
+                          Text { text: "${r.project} · ${r.session_id ?? "stopped"}"; font: mono; fontSize: 8; color: muted; maxLines: 1 }
+                        }
+                        Box {
+                          width: 48; padding: [6, 3]; background: alpha(blue, 0.18); border: 1; borderColor: blue; radius: 0
+                          onTap: { selBranch = r.branch; tab = "layerfs" }
+                          Text { text: "TREE"; font: pixelBold; fontSize: 7; color: bright_blue; align: center }
+                        }
+                        Box {
+                          width: 58; padding: [6, 3]; background: accent; radius: 0
+                          onTap: { run("orca-hub resume ${sh(r.project)} ${sh(r.branch)} --agent ${sh(r.agent)}"); lastNotice = "Resumed @${r.agent} on ${r.branch}"; refresh() }
+                          Text { text: "RESUME"; font: pixelBold; fontSize: 7; color: background; align: center }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // ==================== TAB 3: UNIFIED ORCHESTRATOR / DISPATCH / FAN-OUT ====================
           else if tab == "launch" {
-            // Mode Switcher Card (clean equal-height 2-col row)
+            // 3-Mode Switcher Card (ORCHESTRATOR | DISPATCH | FAN-OUT)
             Row {
-              gap: 6
+              gap: 5
               Box {
                 weight: 1
-                padding: [9, 6]
+                padding: [8, 4]
+                background: launchMode == "orchestrator" ? alpha(green, 0.22) : alpha(surface, 0.92)
+                border: launchMode == "orchestrator" ? 2 : 1
+                borderColor: launchMode == "orchestrator" ? green : border
+                radius: 0
+                onTap: launchMode = "orchestrator"
+                Column {
+                  gap: 2
+                  Text { text: "ORCHESTRATOR"; font: pixelBold; fontSize: 8; color: launchMode == "orchestrator" ? green : muted; align: center; maxLines: 1 }
+                  Text { text: "feedback+converge"; font: mono; fontSize: 7; color: muted; align: center; maxLines: 1 }
+                }
+              }
+              Box {
+                weight: 1
+                padding: [8, 4]
                 background: launchMode == "dispatch" ? alpha(purple, 0.22) : alpha(surface, 0.92)
                 border: launchMode == "dispatch" ? 2 : 1
                 borderColor: launchMode == "dispatch" ? bright_magenta : border
@@ -918,13 +1205,13 @@ widget "orca hub" {
                 onTap: launchMode = "dispatch"
                 Column {
                   gap: 2
-                  Text { text: "AUTO DISPATCH"; font: pixelBold; fontSize: 9; color: launchMode == "dispatch" ? bright_magenta : muted; align: center; maxLines: 1 }
-                  Text { text: "DAG roles + arrow bus"; font: mono; fontSize: 8; color: muted; align: center; maxLines: 1 }
+                  Text { text: "DISPATCH"; font: pixelBold; fontSize: 8; color: launchMode == "dispatch" ? bright_magenta : muted; align: center; maxLines: 1 }
+                  Text { text: "DAG + arrow bus"; font: mono; fontSize: 7; color: muted; align: center; maxLines: 1 }
                 }
               }
               Box {
                 weight: 1
-                padding: [9, 6]
+                padding: [8, 4]
                 background: launchMode == "fanout" ? alpha(blue, 0.2) : alpha(surface, 0.92)
                 border: launchMode == "fanout" ? 2 : 1
                 borderColor: launchMode == "fanout" ? bright_blue : border
@@ -932,8 +1219,8 @@ widget "orca hub" {
                 onTap: launchMode = "fanout"
                 Column {
                   gap: 2
-                  Text { text: "FAN-OUT"; font: pixelBold; fontSize: 9; color: launchMode == "fanout" ? bright_blue : muted; align: center; maxLines: 1 }
-                  Text { text: "same prompt to all"; font: mono; fontSize: 8; color: muted; align: center; maxLines: 1 }
+                  Text { text: "FAN-OUT"; font: pixelBold; fontSize: 8; color: launchMode == "fanout" ? bright_blue : muted; align: center; maxLines: 1 }
+                  Text { text: "same prompt"; font: mono; fontSize: 7; color: muted; align: center; maxLines: 1 }
                 }
               }
             }
@@ -1144,8 +1431,32 @@ widget "orca hub" {
                     }
                   }
 
-                  // Execution style toggle inside composer
-                  if launchMode == "dispatch" {
+                  // Orchestrator / Dispatch policy toggles inside composer
+                  if launchMode == "orchestrator" {
+                    Row {
+                      gap: 6
+                      Box {
+                        weight: 1
+                        padding: [7, 4]
+                        background: orchAutoMerge ? alpha(green, 0.2) : alpha(background, 0.7)
+                        border: 1
+                        borderColor: orchAutoMerge ? green : border
+                        radius: 0
+                        onTap: orchAutoMerge = !orchAutoMerge
+                        Text { text: orchAutoMerge ? "AUTO-MERGE: ON" : "AUTO-MERGE: OFF"; font: pixelBold; fontSize: 7; color: orchAutoMerge ? green : muted; align: center; maxLines: 1 }
+                      }
+                      Box {
+                        weight: 1
+                        padding: [7, 4]
+                        background: orchLeadReview ? alpha(cyan, 0.2) : alpha(background, 0.7)
+                        border: 1
+                        borderColor: orchLeadReview ? bright_cyan : border
+                        radius: 0
+                        onTap: orchLeadReview = !orchLeadReview
+                        Text { text: orchLeadReview ? "LEAD REVIEW: ON" : "LEAD REVIEW: OFF"; font: pixelBold; fontSize: 7; color: orchLeadReview ? bright_cyan : muted; align: center; maxLines: 1 }
+                      }
+                    }
+                  } else if launchMode == "dispatch" {
                     Row {
                       gap: 6
                       Box {
@@ -1182,7 +1493,19 @@ widget "orca hub" {
                     onTap: {
                       if canLaunch {
                         let projArg = selProject == "-" ? "" : activeProject
-                        if launchMode == "dispatch" && trim(taskDraft) != "" {
+                        if launchMode == "orchestrator" {
+                          if orchAutoMerge && orchLeadReview {
+                            run("orca-hub orchestrate --goal ${sh(trim(taskDraft))} --agents ${sh(join(picked, ","))} --project ${sh(projArg)} --auto-merge --lead auto")
+                          } else if orchAutoMerge {
+                            run("orca-hub orchestrate --goal ${sh(trim(taskDraft))} --agents ${sh(join(picked, ","))} --project ${sh(projArg)} --auto-merge")
+                          } else if orchLeadReview {
+                            run("orca-hub orchestrate --goal ${sh(trim(taskDraft))} --agents ${sh(join(picked, ","))} --project ${sh(projArg)} --lead auto")
+                          } else {
+                            run("orca-hub orchestrate --goal ${sh(trim(taskDraft))} --agents ${sh(join(picked, ","))} --project ${sh(projArg)}")
+                          }
+                          lastNotice = "Orchestrated ${len(picked)} agents — feedback & converge will appear in SYNC"
+                          tab = "sessions"
+                        } else if launchMode == "dispatch" && trim(taskDraft) != "" {
                           if runStyle == "plan_only" || contains(taskDraft, "/plan") {
                             run("orca-hub dispatch --goal ${sh(trim(taskDraft))} --agents ${sh(join(picked, ","))} --project ${sh(projArg)} --plan-only")
                             lastNotice = "DAG plan ready on Task Board — review & tap START W1"
@@ -1201,7 +1524,7 @@ widget "orca hub" {
                       }
                     }
                     Text {
-                      text: !canLaunch ? (len(picked) > 0 ? "ENTER A GOAL OR TASK" : "SELECT AT LEAST ONE AGENT") : (launchMode == "dispatch" ? (runStyle == "plan_only" || contains(taskDraft, "/plan") ? "[ >> PLAN DAG ON BOARD (${len(picked)}) ]" : "[ >> AUTO-DISPATCH TO ${len(picked)} AGENTS ]") : "[ >> FAN-OUT TO ${len(picked)} AGENTS ]")
+                      text: !canLaunch ? (len(picked) > 0 ? "ENTER A GOAL OR TASK" : "SELECT AT LEAST ONE AGENT") : (launchMode == "orchestrator" ? "[ >> ORCHESTRATE ${len(picked)} AGENTS + CONVERGE ]" : launchMode == "dispatch" ? (runStyle == "plan_only" || contains(taskDraft, "/plan") ? "[ >> PLAN DAG ON BOARD (${len(picked)}) ]" : "[ >> AUTO-DISPATCH TO ${len(picked)} AGENTS ]") : "[ >> FAN-OUT TO ${len(picked)} AGENTS ]")
                       font: pixelBold
                       fontSize: 10
                       color: canLaunch ? background : muted
@@ -1455,17 +1778,18 @@ widget "orca hub" {
                       let isLive = ln.state == "working" || ln.state == "needs_you" || ln.state == "idle"
                       let isSel = activeLane != null && activeLane.branch == ln.branch
                       let dirtyCnt = ln.dirty ?? 0
+                      // Theme-adaptive lane colors (no 3rd-party brand hex colors)
                       let col = ln.branch == "main" ? accent
-                        : ln.agent == "claude" ? #d97757
-                        : ln.agent == "codex" ? #10a37f
-                        : ln.agent == "kimi" ? #38bdf8
-                        : ln.agent == "agy" ? #8b5cf6
-                        : ln.agent == "opencode" ? #4ade80
-                        : ln.agent == "cursor-agent" ? #60a5fa
-                        : ln.agent == "pi" ? #f59e0b
-                        : ln.agent == "mcode" ? #f472b6
-                        : ln.agent == "grok" ? #facc15
-                        : bright_blue
+                        : ln.agent == "claude" ? accent
+                        : ln.agent == "codex" ? green
+                        : ln.agent == "kimi" ? cyan
+                        : ln.agent == "agy" ? purple
+                        : ln.agent == "opencode" ? bright_green
+                        : ln.agent == "cursor-agent" ? bright_blue
+                        : ln.agent == "pi" ? yellow
+                        : ln.agent == "mcode" ? bright_magenta
+                        : ln.agent == "grok" ? blue
+                        : bright_cyan
 
                       // Highlight selected lane band
                       if isSel {

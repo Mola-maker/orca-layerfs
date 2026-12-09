@@ -222,5 +222,48 @@ class TestHealRestoresOnlyLiveSet(unittest.TestCase):
         self.assertIn("--yolo -c", spawned.call_args.kwargs["resume_cmd"])
 
 
+class TestResumePreservesWorkspace(unittest.TestCase):
+    def test_index_only_dirt_is_not_a_write(self) -> None:
+        home = Path(tempfile.mkdtemp(prefix="orca-preserve-"))
+        orca = OrcaOrchestrator(home)
+        orca.store.diff_workspace = lambda project, branch: {
+            "dirty": 1,
+            "added": [],
+            "modified": [".git/index"],
+            "deleted": [],
+        }
+
+        def checkpoint(*_a, **_k):
+            raise AssertionError("should not checkpoint")
+
+        orca.store.checkpoint = checkpoint
+        self.assertIsNone(orca._preserve_dirty_workspace("p", "b", author="kimi"))
+
+    def test_source_edits_are_checkpointed(self) -> None:
+        home = Path(tempfile.mkdtemp(prefix="orca-preserve-"))
+        orca = OrcaOrchestrator(home)
+        orca.store.diff_workspace = lambda project, branch: {
+            "dirty": 2,
+            "added": ["widgets/converge.owl"],
+            "modified": [".git/index"],
+            "deleted": [],
+        }
+        seen: dict[str, object] = {}
+
+        def checkpoint(project, branch, message="", author="agent"):
+            seen["message"] = message
+            seen["author"] = author
+            return {"ok": True, "commit": "abc", "unchanged": False}
+
+        orca.store.checkpoint = checkpoint
+        saved = orca._preserve_dirty_workspace("p", "b", author="kimi")
+        self.assertIsNotNone(saved)
+        assert saved is not None
+        self.assertEqual(saved["commit"], "abc")
+        self.assertEqual(saved["preserved"], ["widgets/converge.owl"])
+        self.assertEqual(seen["author"], "kimi")
+        self.assertEqual(seen["message"], "checkpoint uncommitted workspace")
+
+
 if __name__ == "__main__":
     unittest.main()

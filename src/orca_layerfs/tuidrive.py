@@ -39,9 +39,15 @@ PERMISSION_DIALOG_PATTERNS = [
 ]
 
 WORKING_INDICATORS = re.compile(
-    r"(esc to (cancel|interrupt)|ctrl\+c to (cancel|stop)|thinking|working|running|reading|writing|editing|searching|building|compiling|generating|analyzing|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⋯)",
+    r"(esc to (cancel|interrupt)|ctrl\+c to (cancel|stop)|working\.\.\.|running\.\.\.|reading\.\.\.|writing\.\.\.|editing\.\.\.|searching\.\.\.|building\.\.\.|compiling\.\.\.|generating\.\.\.|analyzing\.\.\.|⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|⋯)",
     re.I,
 )
+
+GROK_ERROR_LINE = re.compile(r"(turn failed:|agent process exited|was restarted)", re.I)
+GROK_IDLE_FOOTER = re.compile(r"(│\s*❯|shift\+tab:mode|ctrl\+x:shortcuts)", re.I)
+KIMI_IDLE_FOOTER = re.compile(r"(│\s*>\s*(│|$)|ask when needed.*context:)", re.I)
+PI_IDLE_FOOTER = re.compile(r"(↑\d+.*↓\d+.*\(auto\)|step-\d+\s*•)", re.I)
+TUI_AGENTS = frozenset({"claude", "codex", "kimi", "agy", "opencode", "cursor-agent", "pi", "mcode", "grok"})
 
 IDLE_PROMPT_LINE = re.compile(r"(^\s*[>❯›$#]\s*$|^\s*>\s+Try\s|^\s*Ask\s+anything|^\s*\?\s+for\s+shortcuts)", re.I)
 
@@ -108,6 +114,29 @@ def analyze_screen(
         if re.search(r"esc to interrupt", foot_text, re.I):
             return ScreenAnalysis(state="working", last_line=last_line)
 
+    if agent == "grok":
+        if WORKING_INDICATORS.search(foot_text):
+            return ScreenAnalysis(state="working", last_line=last_line)
+        if GROK_ERROR_LINE.search(foot_text):
+            return ScreenAnalysis(state="error", last_line=last_line)
+        if GROK_IDLE_FOOTER.search(foot_text):
+            return ScreenAnalysis(state="idle", last_line=last_line)
+
+    if agent == "kimi":
+        # Strip static model setting label like "K3.1 Pro thinking: high" before checking working status
+        cleaned_foot = re.sub(r"thinking:\s*(low|medium|high|auto)", "", foot_text, flags=re.I)
+        if WORKING_INDICATORS.search(cleaned_foot) or re.search(r"^\s*thought\b|generating|running\s+\d+\s+command", cleaned_foot, re.I | re.M):
+            if not KIMI_IDLE_FOOTER.search(cleaned_foot):
+                return ScreenAnalysis(state="working", last_line=last_line)
+        if KIMI_IDLE_FOOTER.search(cleaned_foot):
+            return ScreenAnalysis(state="idle", last_line=last_line)
+
+    if agent == "pi":
+        if WORKING_INDICATORS.search(foot_text):
+            return ScreenAnalysis(state="working", last_line=last_line)
+        if PI_IDLE_FOOTER.search(foot_text):
+            return ScreenAnalysis(state="idle", last_line=last_line)
+
     # 4. General working vs idle classification
     if WORKING_INDICATORS.search(foot_text):
         return ScreenAnalysis(state="working", last_line=last_line)
@@ -115,7 +144,7 @@ def analyze_screen(
     if foot_lines and IDLE_PROMPT_LINE.search(foot_lines[-1]):
         return ScreenAnalysis(state="idle", last_line=last_line)
 
-    if has_child_proc and agent != "shell":
+    if has_child_proc and agent not in ("shell",) and agent not in TUI_AGENTS:
         return ScreenAnalysis(state="working", last_line=last_line)
 
     return ScreenAnalysis(state="idle", last_line=last_line)
