@@ -11,6 +11,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from orca_layerfs.arrow_store import ArrowLayerFS
+from orca_layerfs.bus import ArrowMessageBus
+from orca_layerfs.dispatcher import build_fast_plan, extract_subtasks, render_agent_brief
 from orca_layerfs.telemetry import ArrowTelemetry
 
 
@@ -106,6 +108,48 @@ class TestArrowLayerFS(unittest.TestCase):
         stats = tele.stats()
         self.assertEqual(stats["archived_rows"], 2)
         self.assertGreater(stats["parquet_bytes"], 0)
+
+    def test_arrow_message_bus_and_compaction(self) -> None:
+        bus = ArrowMessageBus(self.store_home)
+        m1 = bus.post("coordinator", "all", "Team t-1 dispatched", kind="plan", sender_agent="orca", team_id="t-1")
+        m2 = bus.post("claude", "codex", "Core API done, please run tests", kind="handoff", sender_agent="claude", team_id="t-1", project="demo", branch="t-1-claude", commit_id="abc123456789")
+        m3 = bus.post("codex", "claude", "All 12 tests passed!", kind="dm", sender_agent="codex", team_id="t-1")
+        self.assertEqual(m2["kind"], "handoff")
+
+        recent = bus.recent_fast(limit=10)
+        self.assertEqual(len(recent), 3)
+        self.assertEqual(recent[0]["msg_id"], m3["msg_id"])
+
+        codex_inbox = bus.read_all(recipient="codex", team_id="t-1")
+        self.assertEqual(len(codex_inbox), 3)
+
+        comp = bus.compact()
+        self.assertTrue(comp["ok"])
+        self.assertEqual(comp["rows"], 3)
+
+        # Readable after Parquet compaction
+        after = bus.read_all(team_id="t-1")
+        self.assertEqual(len(after), 3)
+
+    def test_smart_dispatcher_clause_split_and_roles(self) -> None:
+        # Multi-clause Chinese/English goal splits across agents
+        clauses = extract_subtasks("实现后端API、补充单元测试以及更新文档", 3)
+        self.assertEqual(len(clauses), 3)
+        plan = build_fast_plan("实现后端API、补充单元测试以及更新文档", ["claude", "codex", "kimi"])
+        self.assertEqual(len(plan), 3)
+        self.assertIn("实现后端API", plan[0]["subtask"])
+        self.assertIn("补充单元测试", plan[1]["subtask"])
+        self.assertIn("更新文档", plan[2]["subtask"])
+
+        # Single high-level goal assigns complementary non-overlapping roles
+        role_plan = build_fast_plan("Optimize storage layer", ["claude", "codex", "kimi"])
+        roles = [p["role"] for p in role_plan]
+        self.assertEqual(len(set(roles)), 3)
+
+        roster = [dict(p, branch=f"t-1-{p['agent']}") for p in role_plan]
+        brief, prompt = render_agent_brief("t-1", "Optimize storage layer", roster[0], roster, "demo", "t-1-claude", "/tmp/ws")
+        self.assertIn("orca-hub handoff", brief)
+        self.assertIn("@codex", prompt)
 
 
 if __name__ == "__main__":

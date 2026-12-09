@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .arrow_store import ArrowLayerFS
+    from .bus import ArrowMessageBus
     from .telemetry import ArrowTelemetry
 
 DEFAULT_HOME = Path(os.environ.get("ORCA_LAYERFS_HOME", str(Path.home() / ".local/share/orca-layerfs")))
@@ -154,10 +155,20 @@ class OrcaOrchestrator:
         self.home.mkdir(parents=True, exist_ok=True)
         self._store: ArrowLayerFS | None = None
         self._telemetry: ArrowTelemetry | None = None
+        self._bus: ArrowMessageBus | None = None
         self.sessions_meta_path = self.home / "sessions.json"
+        self.teams_meta_path = self.home / "teams.json"
         self.summary_cache_path = self.home / "summary_cache.json"
+        self.bus_recent_path = self.home / "bus/recent.json"
         self.hud_cache_path = Path.home() / ".cache/orca-layerfs/hud.json"
         self.hud_cache_path.parent.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def bus(self) -> ArrowMessageBus:
+        if self._bus is None:
+            from .bus import ArrowMessageBus
+            self._bus = ArrowMessageBus(self.home)
+        return self._bus
 
     @property
     def store(self) -> ArrowLayerFS:
@@ -302,6 +313,8 @@ class OrcaOrchestrator:
                 "label": AGENT_BY_KEY.get(detected_agent, {}).get("label", detected_agent.upper()),
                 "project": project or Path(cur_path).name,
                 "branch": branch or "-",
+                "team_id": smeta.get("team_id", ""),
+                "role": smeta.get("role", ""),
                 "task": smeta.get("task", ""),
                 "state": state,
                 "rss_kb": rss_kb,
@@ -337,11 +350,23 @@ class OrcaOrchestrator:
 
         return sessions
 
-    def _build_launch_cmd(self, agent_key: str, workspace: str, task: str, session_name: str, project: str, branch: str) -> str:
+    def _build_launch_cmd(
+        self,
+        agent_key: str,
+        workspace: str,
+        task: str,
+        session_name: str,
+        project: str,
+        branch: str,
+        team_id: str = "",
+        role: str = "",
+    ) -> str:
         spec = AGENT_BY_KEY.get(agent_key)
         env_prefix = (
             f"export ORCA_SESSION={shlex.quote(session_name)} "
             f"ORCA_AGENT={shlex.quote(agent_key)} "
+            f"ORCA_TEAM={shlex.quote(team_id)} "
+            f"ORCA_ROLE={shlex.quote(role)} "
             f"LAYERFS_PROJECT={shlex.quote(project)} "
             f"LAYERFS_BRANCH={shlex.quote(branch)} "
             f"LAYERFS_WORKSPACE={shlex.quote(workspace)}; "
@@ -368,6 +393,9 @@ class OrcaOrchestrator:
         task: str = "",
         cwd: str = "",
         auto_fork: bool = True,
+        team_id: str = "",
+        role: str = "",
+        brief_md: str = "",
     ) -> dict[str, Any]:
         """Launch a single agent in an isolated LayerFS branch workspace + persistent tmux session."""
         t0 = time.perf_counter()
@@ -391,11 +419,19 @@ class OrcaOrchestrator:
             else:
                 raise KeyError(f"branch not found: {project}/{branch}")
 
+        if brief_md and Path(workspace).is_dir():
+            try:
+                (Path(workspace) / ".orca-brief.md").write_text(brief_md, encoding="utf-8")
+            except OSError:
+                pass
+
         safe_proj = re.sub(r"[^a-zA-Z0-9_-]", "-", project or "local")[:16]
         safe_agent = re.sub(r"[^a-zA-Z0-9_-]", "-", agent)[:12]
         session_name = f"orca-{safe_proj}-{safe_agent}-{short_id}"
 
-        launch_cmd = self._build_launch_cmd(agent, workspace, task, session_name, project, branch)
+        launch_cmd = self._build_launch_cmd(
+            agent, workspace, task, session_name, project, branch, team_id=team_id, role=role
+        )
         res = subprocess.run(
             ["tmux", "new-session", "-d", "-s", session_name, "-c", workspace, "bash", "-lc", launch_cmd],
             capture_output=True,
@@ -419,6 +455,8 @@ class OrcaOrchestrator:
             "project": project,
             "branch": branch,
             "workspace": workspace,
+            "team_id": team_id,
+            "role": role,
             "task": task,
             "created_at_ms": _now_ms(),
         }
@@ -428,12 +466,214 @@ class OrcaOrchestrator:
             "ok": True,
             "session": session_name,
             "agent": agent,
+            "role": role,
+            "team_id": team_id,
             "project": project,
             "branch": branch,
             "workspace": workspace,
             "task": task,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+
+    def dispatch(
+        self,
+        goal: str,
+        agents: list[str],
+        project: str = "",
+        from_branch: str = "main",
+        cwd: str = "",
+        planner: str = "fast",
+    ) -> dict[str, Any]:
+        """Auto-decompose a single goal into specialized per-agent subtasks, fork branches,
+        post squad plan to the Apache Arrow message bus, and launch all agents in parallel."""
+        from .dispatcher import build_fast_plan, build_llm_plan, render_agent_brief
+
+        t0 = time.perf_counter()
+        clean_agents = [a.strip().lower() for a in agents if a.strip()]
+        if not clean_agents:
+            raise ValueError("at least one agent must be specified")
+        if not goal.strip():
+            raise ValueError("goal must not be empty")
+
+        project_files: list[str] = []
+        if project:
+            try:
+                refs = self.store._read_refs()
+                bhead = refs["projects"][project]["branches"][from_branch]["head"]
+                mtbl = self.store._read_manifest_table(bhead)
+                project_files = mtbl["path"].to_pylist()
+            except Exception:
+                project_files = []
+
+        if planner and planner != "fast":
+            plan = build_llm_plan(planner, goal, clean_agents, project_files)
+        else:
+            plan = build_fast_plan(goal, clean_agents, project_files)
+
+        team_id = f"t-{uuid.uuid4().hex[:4]}"
+        roster: list[dict[str, str]] = []
+        for idx, item in enumerate(plan):
+            ag = item["agent"]
+            br = f"{team_id}-{ag}" if project else ""
+            # Avoid duplicate branch names if the same agent appears twice
+            if project and any(r["branch"] == br for r in roster):
+                br = f"{team_id}-{ag}-{idx + 1}"
+            roster.append({
+                "agent": ag,
+                "role": item["role"],
+                "subtask": item["subtask"],
+                "branch": br,
+            })
+
+        # Post the squad plan onto the Apache Arrow Message Bus
+        summary_lines = " | ".join(f"@{r['agent']}({r['role']})" for r in roster)
+        self.bus.post(
+            sender="coordinator",
+            sender_agent="orca",
+            recipient="all",
+            kind="plan",
+            body=f"Team {team_id} dispatched ({summary_lines}): {goal.strip()}",
+            team_id=team_id,
+            project=project,
+            branch=from_branch,
+        )
+
+        # Launch all agents in parallel, each with its own LayerFS branch + brief
+        results: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+
+        def _launch_one(entry: dict[str, str]) -> dict[str, Any]:
+            ws_hint = str(self.store._workspace_dir(project, entry["branch"])) if project else (cwd or str(Path.home()))
+            brief_md, prompt = render_agent_brief(
+                team_id=team_id,
+                goal=goal,
+                my_entry=entry,
+                roster=roster,
+                project=project,
+                branch=entry["branch"],
+                workspace=ws_hint,
+            )
+            return self.spawn(
+                agent=entry["agent"],
+                project=project,
+                branch=entry["branch"],
+                from_branch=from_branch,
+                task=prompt,
+                cwd=cwd,
+                auto_fork=True,
+                team_id=team_id,
+                role=entry["role"],
+                brief_md=brief_md,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(roster))) as pool:
+            futs = {pool.submit(_launch_one, r): r for r in roster}
+            for fut in concurrent.futures.as_completed(futs):
+                r = futs[fut]
+                try:
+                    results.append(fut.result())
+                except Exception as exc:
+                    errors.append({"agent": r["agent"], "error": str(exc)})
+
+        return {
+            "ok": len(errors) == 0,
+            "team_id": team_id,
+            "goal": goal,
+            "planner": planner,
+            "plan": roster,
+            "launched": results,
+            "errors": errors,
+            "count": len(results),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    def say(self, body: str, sender: str = "", team_id: str = "", poke: bool = False) -> dict[str, Any]:
+        """Broadcast a message to all teammates via the Apache Arrow Message Bus."""
+        who = sender or os.environ.get("ORCA_AGENT") or os.environ.get("ORCA_SESSION") or "user"
+        ag = os.environ.get("ORCA_AGENT") or who
+        team = team_id or os.environ.get("ORCA_TEAM", "")
+        msg = self.bus.post(
+            sender=who,
+            sender_agent=ag,
+            recipient="all",
+            kind="chat",
+            body=body,
+            team_id=team,
+            project=os.environ.get("LAYERFS_PROJECT", ""),
+            branch=os.environ.get("LAYERFS_BRANCH", ""),
+        )
+        sessions = self.list_sessions(include_dirty=False)
+        delivered = self.bus.deliver_to_sessions(msg, sessions, poke=poke)
+        return {"ok": True, "message": msg, "delivered": delivered}
+
+    def dm(self, recipient: str, body: str, sender: str = "", team_id: str = "", poke: bool = False) -> dict[str, Any]:
+        """Direct-message a specific agent or session and wake it if idle."""
+        who = sender or os.environ.get("ORCA_AGENT") or os.environ.get("ORCA_SESSION") or "user"
+        ag = os.environ.get("ORCA_AGENT") or who
+        team = team_id or os.environ.get("ORCA_TEAM", "")
+        msg = self.bus.post(
+            sender=who,
+            sender_agent=ag,
+            recipient=recipient.lstrip("@"),
+            kind="dm",
+            body=body,
+            team_id=team,
+            project=os.environ.get("LAYERFS_PROJECT", ""),
+            branch=os.environ.get("LAYERFS_BRANCH", ""),
+        )
+        sessions = self.list_sessions(include_dirty=False)
+        delivered = self.bus.deliver_to_sessions(msg, sessions, poke=poke)
+        return {"ok": True, "message": msg, "delivered": delivered}
+
+    def handoff(
+        self,
+        recipient: str,
+        body: str,
+        session: str = "",
+        sender: str = "",
+        poke: bool = False,
+    ) -> dict[str, Any]:
+        """Auto-checkpoint sender's LayerFS branch and hand off the commit to a teammate."""
+        sid = session or os.environ.get("ORCA_SESSION", "")
+        who = sender or os.environ.get("ORCA_AGENT") or sid or "user"
+        ag = os.environ.get("ORCA_AGENT") or who
+        team = os.environ.get("ORCA_TEAM", "")
+        project = os.environ.get("LAYERFS_PROJECT", "")
+        branch = os.environ.get("LAYERFS_BRANCH", "")
+        commit_id = ""
+
+        if sid:
+            meta = self._read_meta().get(sid, {})
+            project = project or meta.get("project", "")
+            branch = branch or meta.get("branch", "")
+            team = team or meta.get("team_id", "")
+            ag = meta.get("agent", ag)
+            if project and branch:
+                cp = self.store.checkpoint(project, branch, message=f"handoff to {recipient}: {body[:60]}", author=ag)
+                commit_id = cp.get("commit", "")
+        elif project and branch:
+            cp = self.store.checkpoint(project, branch, message=f"handoff to {recipient}: {body[:60]}", author=ag)
+            commit_id = cp.get("commit", "")
+
+        msg = self.bus.post(
+            sender=who,
+            sender_agent=ag,
+            recipient=recipient.lstrip("@"),
+            kind="handoff",
+            body=body,
+            team_id=team,
+            project=project,
+            branch=branch,
+            commit_id=commit_id,
+        )
+        sessions = self.list_sessions(include_dirty=False)
+        delivered = self.bus.deliver_to_sessions(msg, sessions, poke=poke)
+        return {"ok": True, "message": msg, "commit": commit_id, "delivered": delivered}
+
+    def inbox(self, for_agent: str = "", team_id: str = "", limit: int = 20) -> list[dict[str, Any]]:
+        target = for_agent or os.environ.get("ORCA_AGENT") or os.environ.get("ORCA_SESSION") or ""
+        team = team_id or os.environ.get("ORCA_TEAM", "")
+        return self.bus.read_all(recipient=target or None, team_id=team or None, limit=limit)
 
     def fanout(
         self,
@@ -555,12 +795,21 @@ class OrcaOrchestrator:
         lfs = self._fast_layerfs_summary()
         tele_hot = (self.home / "telemetry/hot.arrowlog").stat().st_size if (self.home / "telemetry/hot.arrowlog").exists() else 0
         tele_pq = (self.home / "telemetry/sessions.parquet").stat().st_size if (self.home / "telemetry/sessions.parquet").exists() else 0
+        bus_recent: list[dict[str, Any]] = []
+        if self.bus_recent_path.exists():
+            try:
+                raw_bus = json.loads(self.bus_recent_path.read_text(encoding="utf-8"))
+                if isinstance(raw_bus, list):
+                    bus_recent = list(reversed(raw_bus[-20:]))
+            except Exception:
+                bus_recent = []
         payload = {
             "ts_ms": _now_ms(),
             "counts": counts,
             "sessions": sessions,
             "agents": agents,
             "layerfs": lfs,
+            "bus": {"count": len(bus_recent), "recent": bus_recent},
             "telemetry": {"hot_ipc_bytes": tele_hot, "parquet_bytes": tele_pq},
             "hud_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }

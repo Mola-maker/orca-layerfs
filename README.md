@@ -36,14 +36,23 @@ Run `python3 benchmarks/bench_arrow_vs_sqlite.py` to reproduce on your device:
 # 1. Import a project folder into the Arrow+ZSTD store
 orca-hub init myproj /path/to/repo
 
-# 2. Launch multiple different agents simultaneously on isolated LayerFS branches
+# 2. Auto-decompose a single goal across specialized agents + shared Arrow bus
+orca-hub dispatch --goal "实现后端API、补充单元测试以及更新文档" --agents claude,codex,kimi --project myproj
+
+# Or fan-out the same task to multiple agents in parallel
 orca-hub fanout --agents claude,codex,kimi,agy --project myproj --task "Review and optimize the parser"
 
-# 3. Inspect live sessions & LayerFS stats
+# 3. Inter-agent Apache Arrow IPC Message Bus
+orca-hub say "Core API contract ready"                  # broadcast to squad
+orca-hub dm codex "Please run integration tests"        # direct message (wakes idle agent)
+orca-hub handoff codex "Auth module complete"           # auto-checkpoint LayerFS + send commit ID
+orca-hub inbox                                          # read incoming messages
+
+# 4. Inspect live sessions, bus & LayerFS stats
 orca-hub hud
 orca-hub status
 
-# 4. Checkpoint, diff, publish (3-way conflict checked), or rewind
+# 5. Checkpoint, diff, publish (3-way conflict checked), or rewind
 orca-hub checkpoint myproj claude-a1b2 -m "finished refactor"
 orca-hub publish myproj claude-a1b2
 orca-hub rewind myproj claude-a1b2 <commit-id>

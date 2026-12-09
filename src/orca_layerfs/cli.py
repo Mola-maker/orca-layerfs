@@ -38,12 +38,51 @@ def main(argv: list[str] | None = None) -> int:
     p_spawn.add_argument("--cwd", default="", help="Working directory when not using a LayerFS project")
 
     # Parallel multi-agent fanout
-    p_fan = sub.add_parser("fanout", help="Launch multiple agents simultaneously in isolated LayerFS branches")
+    p_fan = sub.add_parser("fanout", help="Launch multiple agents simultaneously with the same task")
     p_fan.add_argument("--agents", required=True, help="Comma-separated agents, e.g. claude,codex,kimi")
     p_fan.add_argument("--project", default="", help="LayerFS project name")
     p_fan.add_argument("--from", dest="from_branch", default="main")
     p_fan.add_argument("--task", default="", help="Shared task / prompt for all launched agents")
     p_fan.add_argument("--cwd", default="", help="Working directory when not using a LayerFS project")
+
+    # Auto-decomposing squad dispatch
+    p_disp = sub.add_parser("dispatch", help="Auto-split a goal into specialized per-agent subtasks and launch squad")
+    p_disp.add_argument("--goal", required=True, help="High-level goal to decompose across agents")
+    p_disp.add_argument("--agents", required=True, help="Comma-separated agents, e.g. claude,codex,kimi")
+    p_disp.add_argument("--project", default="", help="LayerFS project name")
+    p_disp.add_argument("--from", dest="from_branch", default="main")
+    p_disp.add_argument("--planner", default="fast", help="fast (instant) | claude | codex | agy")
+    p_disp.add_argument("--cwd", default="")
+
+    # Apache Arrow Inter-Agent Message Bus
+    p_say = sub.add_parser("say", help="Broadcast a message to all teammates on the Arrow bus")
+    p_say.add_argument("body")
+    p_say.add_argument("--from", dest="sender", default="")
+    p_say.add_argument("--team", default="")
+    p_say.add_argument("--poke", action="store_true", help="Force tmux prompt delivery even if working")
+
+    p_dm = sub.add_parser("dm", help="Direct-message a specific agent/session and wake it if idle")
+    p_dm.add_argument("to")
+    p_dm.add_argument("body")
+    p_dm.add_argument("--from", dest="sender", default="")
+    p_dm.add_argument("--team", default="")
+    p_dm.add_argument("--poke", action="store_true")
+
+    p_ho = sub.add_parser("handoff", help="Checkpoint LayerFS branch and hand off commit to a teammate")
+    p_ho.add_argument("to")
+    p_ho.add_argument("body")
+    p_ho.add_argument("--session", default="")
+    p_ho.add_argument("--from", dest="sender", default="")
+    p_ho.add_argument("--poke", action="store_true")
+
+    p_inb = sub.add_parser("inbox", help="Read incoming messages for this agent/session")
+    p_inb.add_argument("--for", dest="for_agent", default="")
+    p_inb.add_argument("--team", default="")
+    p_inb.add_argument("--limit", type=int, default=20)
+
+    p_bus = sub.add_parser("bus", help="View recent Arrow message bus feed")
+    p_bus.add_argument("--limit", type=int, default=25)
+    sub.add_parser("bus-compact", help="Compact hot Arrow IPC bus frames into ZSTD Parquet")
 
     # Session controls
     p_send = sub.add_parser("send", help="Send text or ^C to a running session")
@@ -127,6 +166,27 @@ def main(argv: list[str] | None = None) -> int:
                 task=args.task,
                 cwd=args.cwd,
             ))
+        elif args.cmd == "dispatch":
+            _out(orca.dispatch(
+                goal=args.goal,
+                agents=args.agents.split(","),
+                project=args.project,
+                from_branch=args.from_branch,
+                cwd=args.cwd,
+                planner=args.planner,
+            ))
+        elif args.cmd == "say":
+            _out(orca.say(args.body, sender=args.sender, team_id=args.team, poke=args.poke))
+        elif args.cmd == "dm":
+            _out(orca.dm(args.to, args.body, sender=args.sender, team_id=args.team, poke=args.poke))
+        elif args.cmd == "handoff":
+            _out(orca.handoff(args.to, args.body, session=args.session, sender=args.sender, poke=args.poke))
+        elif args.cmd == "inbox":
+            _out(orca.inbox(for_agent=args.for_agent, team_id=args.team, limit=args.limit))
+        elif args.cmd == "bus":
+            _out(orca.bus.read_all(limit=args.limit))
+        elif args.cmd == "bus-compact":
+            _out(orca.bus.compact())
         elif args.cmd == "send":
             _out(orca.send_input(args.session, args.text))
         elif args.cmd == "stop":

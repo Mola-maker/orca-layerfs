@@ -21,9 +21,12 @@ widget "orca hub" {
   source modes = android.modes
 
   state tab = "sessions"
+  state launchMode = "dispatch" persist
   state picked = ["claude", "codex", "kimi"] persist
   state selProject = "" persist
   state taskDraft = ""
+  state busTo = "all"
+  state busDraft = ""
   state sendTarget = ""
   state sendDraft = ""
   state newProjName = ""
@@ -36,6 +39,10 @@ widget "orca hub" {
   let agents = h.agents ?? []
   let lfs = h.layerfs ?? {}
   let projects = lfs.projects ?? []
+  let bus = h.bus ?? {}
+  let busMsgs = bus.recent ?? []
+  let busCnt = bus.count ?? 0
+  let latestMsg = first(busMsgs)
   let workingCnt = counts.working ?? 0
   let askCnt = counts.needs_you ?? 0
   let idleCnt = counts.idle ?? 0
@@ -239,6 +246,7 @@ widget "orca hub" {
         : agentKey == "pi" ? piBotArt
         : agentKey == "mcode" ? mcodeArt
         : agentKey == "grok" ? grokArt
+        : agentKey == "orca" || agentKey == "coordinator" ? orcaArt
         : shellArt
       let pal = agentKey == "claude" ? claudePal
         : agentKey == "codex" ? codexPal
@@ -249,6 +257,7 @@ widget "orca hub" {
         : agentKey == "pi" ? piPal
         : agentKey == "mcode" ? mcodePal
         : agentKey == "grok" ? grokPal
+        : agentKey == "orca" || agentKey == "coordinator" ? orcaPal
         : shellPal
 
       // State-driven pixel bounce / levitation / jitter
@@ -456,38 +465,73 @@ widget "orca hub" {
         }
       }
 
+      // Live Arrow Bus Ticker (latest inter-agent message)
+      if latestMsg != null {
+        Box {
+          fill: width
+          padding: [5, 8]
+          background: alpha(purple, 0.14)
+          border: 1
+          borderColor: alpha(purple, 0.55)
+          radius: 0
+          onTap: { tab = "bus"; screen() }
+          Row {
+            gap: 6
+            align: center
+            Box {
+              width: 36
+              padding: [1, 3]
+              background: alpha(purple, 0.3)
+              radius: 0
+              Text { text: upper(take(latestMsg.kind ?? "BUS", 4)); font: pixelBold; fontSize: 7; color: bright_magenta; align: center; maxLines: 1 }
+            }
+            Text { text: "@${latestMsg.sender}->${latestMsg.recipient}: ${latestMsg.body}"; font: mono; fontSize: 9; color: foreground; weight: 1; maxLines: 1 }
+          }
+        }
+      }
+
       // Unified Bottom Command Bar
       Row {
-        gap: 6
+        gap: 5
         Box {
           weight: 1
-          padding: [8, 6]
+          padding: [7, 4]
           background: accent
           border: 1
           borderColor: bright_foreground
           radius: 0
           onTap: { tab = "launch"; screen() }
-          Text { text: "+ LAUNCH"; font: pixelBold; fontSize: 9; color: background; align: center; maxLines: 1 }
+          Text { text: "+ GO"; font: pixelBold; fontSize: 9; color: background; align: center; maxLines: 1 }
         }
         Box {
           weight: 1
-          padding: [8, 6]
+          padding: [7, 4]
           background: alpha(surface, 0.95)
           border: 1
           borderColor: alpha(border, 0.9)
           radius: 0
           onTap: { tab = "sessions"; screen() }
-          Text { text: "SESSIONS (${totalCnt})"; font: pixelBold; fontSize: 9; color: foreground; align: center; maxLines: 1 }
+          Text { text: "RUN (${totalCnt})"; font: pixelBold; fontSize: 8; color: foreground; align: center; maxLines: 1 }
         }
         Box {
           weight: 1
-          padding: [8, 6]
+          padding: [7, 4]
+          background: alpha(surface, 0.95)
+          border: 1
+          borderColor: alpha(purple, 0.65)
+          radius: 0
+          onTap: { tab = "bus"; screen() }
+          Text { text: "BUS (${busCnt})"; font: pixelBold; fontSize: 8; color: bright_magenta; align: center; maxLines: 1 }
+        }
+        Box {
+          weight: 1
+          padding: [7, 4]
           background: alpha(surface, 0.95)
           border: 1
           borderColor: alpha(border, 0.9)
           radius: 0
           onTap: { tab = "layerfs"; screen() }
-          Text { text: "LAYERFS (${lfs.project_count ?? 0})"; font: pixelBold; fontSize: 9; color: bright_blue; align: center; maxLines: 1 }
+          Text { text: "FS (${lfs.project_count ?? 0})"; font: pixelBold; fontSize: 8; color: bright_blue; align: center; maxLines: 1 }
         }
       }
     }
@@ -516,38 +560,48 @@ widget "orca hub" {
         gap: 10
         padding: [12, 12, 18, 12]
 
-        // Tab Switcher Bar
+        // Tab Switcher Bar (4 tabs)
         Row {
-          gap: 6
+          gap: 5
           Box {
             weight: 1
-            padding: [9, 4]
+            padding: [8, 3]
             background: tab == "sessions" ? accent : alpha(surface, 0.92)
             border: 1
             borderColor: tab == "sessions" ? bright_foreground : border
             radius: 0
             onTap: tab = "sessions"
-            Text { text: "SESSIONS (${totalCnt})"; font: pixelBold; fontSize: 8; color: tab == "sessions" ? background : foreground; align: center; maxLines: 1 }
+            Text { text: "RUN (${totalCnt})"; font: pixelBold; fontSize: 8; color: tab == "sessions" ? background : foreground; align: center; maxLines: 1 }
           }
           Box {
             weight: 1
-            padding: [9, 4]
+            padding: [8, 3]
             background: tab == "launch" ? accent : alpha(surface, 0.92)
             border: 1
             borderColor: tab == "launch" ? bright_foreground : border
             radius: 0
             onTap: tab = "launch"
-            Text { text: "+ LAUNCH"; font: pixelBold; fontSize: 8; color: tab == "launch" ? background : foreground; align: center; maxLines: 1 }
+            Text { text: "+ GO"; font: pixelBold; fontSize: 8; color: tab == "launch" ? background : foreground; align: center; maxLines: 1 }
           }
           Box {
             weight: 1
-            padding: [9, 4]
+            padding: [8, 3]
+            background: tab == "bus" ? accent : alpha(surface, 0.92)
+            border: 1
+            borderColor: tab == "bus" ? bright_foreground : border
+            radius: 0
+            onTap: tab = "bus"
+            Text { text: "BUS (${busCnt})"; font: pixelBold; fontSize: 8; color: tab == "bus" ? background : bright_magenta; align: center; maxLines: 1 }
+          }
+          Box {
+            weight: 1
+            padding: [8, 3]
             background: tab == "layerfs" ? accent : alpha(surface, 0.92)
             border: 1
             borderColor: tab == "layerfs" ? bright_foreground : border
             radius: 0
             onTap: tab = "layerfs"
-            Text { text: "LAYERFS"; font: pixelBold; fontSize: 8; color: tab == "layerfs" ? background : foreground; align: center; maxLines: 1 }
+            Text { text: "FS"; font: pixelBold; fontSize: 8; color: tab == "layerfs" ? background : bright_blue; align: center; maxLines: 1 }
           }
         }
 
@@ -629,7 +683,7 @@ widget "orca hub" {
                         Row {
                           gap: 6
                           align: center
-                          Text { text: upper(s.label ?? s.agent); font: pixelBold; fontSize: 12; color: foreground; weight: 1; maxLines: 1 }
+                          Text { text: upper(s.label ?? s.agent) + (s.role != null && s.role != "" ? " [${s.role}]" : ""); font: pixelBold; fontSize: 11; color: foreground; weight: 1; maxLines: 1 }
                           StatusPill { stateName: s.state }
                         }
                         Text { text: "${s.project} // ${s.branch}  (${s.uptime} · ${s.rss_mb ?? 0} MB)"; font: mono; fontSize: 10; color: accent; maxLines: 1 }
@@ -724,8 +778,40 @@ widget "orca hub" {
             }
           }
 
-          // ==================== TAB 2: PARALLEL LAUNCH ====================
+          // ==================== TAB 2: UNIFIED DISPATCH / FAN-OUT ====================
           else if tab == "launch" {
+            Row {
+              gap: 6
+              Box {
+                weight: 1
+                padding: [8, 6]
+                background: launchMode == "dispatch" ? alpha(purple, 0.25) : alpha(surface, 0.9)
+                border: launchMode == "dispatch" ? 2 : 1
+                borderColor: launchMode == "dispatch" ? bright_magenta : border
+                radius: 0
+                onTap: launchMode = "dispatch"
+                Column {
+                  gap: 2
+                  Text { text: "AUTO DISPATCH"; font: pixelBold; fontSize: 9; color: launchMode == "dispatch" ? bright_magenta : muted; align: center }
+                  Text { text: "split roles + arrow bus"; font: mono; fontSize: 8; color: muted; align: center }
+                }
+              }
+              Box {
+                weight: 1
+                padding: [8, 6]
+                background: launchMode == "fanout" ? alpha(blue, 0.22) : alpha(surface, 0.9)
+                border: launchMode == "fanout" ? 2 : 1
+                borderColor: launchMode == "fanout" ? bright_blue : border
+                radius: 0
+                onTap: launchMode = "fanout"
+                Column {
+                  gap: 2
+                  Text { text: "FAN-OUT"; font: pixelBold; fontSize: 9; color: launchMode == "fanout" ? bright_blue : muted; align: center }
+                  Text { text: "same prompt to all"; font: mono; fontSize: 8; color: muted; align: center }
+                }
+              }
+            }
+
             Text { text: "1. SELECT AGENTS (MULTI-SELECT)"; font: pixelBold; fontSize: 10; color: accent }
 
             Grid {
@@ -776,7 +862,7 @@ widget "orca hub" {
               }
             }
 
-            Text { text: "3. SHARED TASK / PROMPT (OPTIONAL)"; font: pixelBold; fontSize: 10; color: accent }
+            Text { text: launchMode == "dispatch" ? "3. GOAL (AUTO-SPLIT ACROSS SQUAD)" : "3. SHARED PROMPT (OPTIONAL)"; font: pixelBold; fontSize: 10; color: accent }
             Box {
               fill: width
               padding: 8
@@ -786,7 +872,7 @@ widget "orca hub" {
               radius: 0
               Input {
                 text: taskDraft
-                placeholder: "leave blank for interactive TUI, or type task..."
+                placeholder: launchMode == "dispatch" ? "e.g. build API, add unit tests, and update docs" : "leave blank for interactive TUI, or type task..."
                 onChange: taskDraft = value
               }
             }
@@ -801,19 +887,151 @@ widget "orca hub" {
               onTap: {
                 if len(picked) > 0 {
                   let projArg = selProject == "-" ? "" : activeProject
-                  run("orca-hub fanout --agents ${sh(join(picked, ","))} --project ${sh(projArg)} --task ${sh(taskDraft)}")
-                  lastNotice = "Launched ${len(picked)} agents in parallel (${join(picked, ", ")})"
+                  if launchMode == "dispatch" && trim(taskDraft) != "" {
+                    run("orca-hub dispatch --goal ${sh(trim(taskDraft))} --agents ${sh(join(picked, ","))} --project ${sh(projArg)}")
+                    lastNotice = "Auto-dispatched ${len(picked)} agents with Arrow bus (${join(picked, ", ")})"
+                  } else {
+                    run("orca-hub fanout --agents ${sh(join(picked, ","))} --project ${sh(projArg)} --task ${sh(taskDraft)}")
+                    lastNotice = "Launched ${len(picked)} agents in parallel (${join(picked, ", ")})"
+                  }
                   taskDraft = ""
                   tab = "sessions"
                   refresh()
                 }
               }
               Text {
-                text: len(picked) > 0 ? "[ >> LAUNCH ${len(picked)} AGENTS IN PARALLEL ]" : "SELECT AT LEAST ONE AGENT"
+                text: len(picked) > 0 ? (launchMode == "dispatch" ? "[ >> AUTO-DISPATCH TO ${len(picked)} AGENTS ]" : "[ >> FAN-OUT TO ${len(picked)} AGENTS ]") : "SELECT AT LEAST ONE AGENT"
                 font: pixelBold
-                fontSize: 11
+                fontSize: 10
                 color: len(picked) > 0 ? background : muted
                 align: center
+              }
+            }
+          }
+
+          // ==================== TAB 3: INTER-AGENT ARROW BUS ====================
+          else if tab == "bus" {
+            Box {
+              fill: width
+              padding: 10
+              background: alpha(surface, 0.94)
+              border: 1
+              borderColor: alpha(purple, 0.65)
+              radius: 0
+              Column {
+                gap: 8
+                Text { text: "SEND MESSAGE ON ARROW BUS (TO: @${busTo})"; font: pixelBold; fontSize: 9; color: bright_magenta }
+                Grid {
+                  columns: 3
+                  gap: 5
+                  Box {
+                    padding: [5, 4]
+                    background: busTo == "all" ? accent : alpha(background, 0.7)
+                    border: 1
+                    borderColor: busTo == "all" ? bright_foreground : border
+                    radius: 0
+                    onTap: busTo = "all"
+                    Text { text: "@ALL"; font: pixelBold; fontSize: 8; color: busTo == "all" ? background : foreground; align: center; maxLines: 1 }
+                  }
+                  for s in sessions.take(5) key s.id {
+                    Box {
+                      padding: [5, 4]
+                      background: busTo == s.agent ? accent : alpha(background, 0.7)
+                      border: 1
+                      borderColor: busTo == s.agent ? bright_foreground : border
+                      radius: 0
+                      onTap: busTo = s.agent
+                      Text { text: "@${s.agent == "cursor-agent" ? "CURSOR" : upper(s.agent)}"; font: pixelBold; fontSize: 8; color: busTo == s.agent ? background : foreground; align: center; maxLines: 1 }
+                    }
+                  }
+                }
+                Row {
+                  gap: 6
+                  align: center
+                  Input {
+                    text: busDraft
+                    placeholder: "message teammates (wakes idle agents)..."
+                    onChange: busDraft = value
+                    onSubmit: {
+                      if trim(value) != "" {
+                        if busTo == "all" {
+                          run("orca-hub say ${sh(trim(value))} --from user --poke")
+                        } else {
+                          run("orca-hub dm ${sh(busTo)} ${sh(trim(value))} --from user --poke")
+                        }
+                        lastNotice = "Posted to @${busTo} on Arrow bus"
+                        busDraft = ""
+                        refresh()
+                      }
+                    }
+                    weight: 1
+                  }
+                  Button {
+                    text: "post"
+                    color: accent
+                    onTap: {
+                      if trim(busDraft) != "" {
+                        if busTo == "all" {
+                          run("orca-hub say ${sh(trim(busDraft))} --from user --poke")
+                        } else {
+                          run("orca-hub dm ${sh(busTo)} ${sh(trim(busDraft))} --from user --poke")
+                        }
+                        lastNotice = "Posted to @${busTo} on Arrow bus"
+                        busDraft = ""
+                        refresh()
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            if len(busMsgs) == 0 {
+              Box {
+                fill: width
+                padding: 18
+                background: alpha(surface, 0.9)
+                border: 1
+                borderColor: border
+                radius: 0
+                Text { text: "NO MESSAGES YET // USE AUTO DISPATCH OR POST ABOVE"; font: pixel; fontSize: 9; color: muted; align: center }
+              }
+            } else {
+              for m in busMsgs key m.msg_id {
+                Box {
+                  fill: width
+                  padding: 10
+                  background: alpha(surface, 0.94)
+                  border: 1
+                  borderColor: alpha(m.kind == "handoff" ? green : m.kind == "plan" ? purple : m.kind == "dm" ? yellow : border, 0.75)
+                  radius: 0
+                  Row {
+                    gap: 8
+                    align: top
+                    AgentMascot { agentKey: m.sender_agent ?? m.sender; status: m.kind == "handoff" ? "done" : "idle"; boxSize: 32; phase: hash(m.msg_id) * 6 }
+                    Column {
+                      weight: 1
+                      gap: 4
+                      Row {
+                        gap: 6
+                        align: center
+                        Box {
+                          width: 48
+                          padding: [2, 3]
+                          background: alpha(m.kind == "handoff" ? green : m.kind == "plan" ? purple : m.kind == "dm" ? yellow : blue, 0.2)
+                          radius: 0
+                          Text { text: upper(take(m.kind ?? "CHAT", 7)); font: pixelBold; fontSize: 7; color: m.kind == "handoff" ? green : m.kind == "plan" ? bright_magenta : m.kind == "dm" ? yellow : bright_blue; align: center; maxLines: 1 }
+                        }
+                        Text { text: "@${m.sender} -> @${m.recipient}"; font: pixelBold; fontSize: 9; color: foreground; weight: 1; maxLines: 1 }
+                        Text { text: m.time ?? ""; font: pixel; fontSize: 7; color: muted; maxLines: 1 }
+                      }
+                      Text { text: m.body; font: mono; fontSize: 10; color: foreground; maxLines: 5 }
+                      if m.commit_id != null && m.commit_id != "" {
+                        Text { text: "LAYERFS // ${m.project}/${m.branch}@${take(m.commit_id, 7)}"; font: pixel; fontSize: 7; color: green; maxLines: 1 }
+                      }
+                    }
+                  }
+                }
               }
             }
           }
