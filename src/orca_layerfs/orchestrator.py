@@ -565,19 +565,27 @@ class OrcaOrchestrator:
         launch_cmd = self._build_launch_cmd(
             agent, workspace, task, session_name, env_info=env_info, resume_cmd=resume_cmd, lean=lean
         )
-        res = subprocess.run(
-            ["tmux", "new-session", "-d", "-s", session_name, "-c", workspace, "bash", "-lc", launch_cmd],
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode != 0:
-            raise RuntimeError(f"tmux new-session failed: {res.stderr.strip()}")
+        # The server must already exist under the session-long proot. new-session
+        # on a dead socket would fork a server into this command, and proot
+        # --kill-on-exit would then kill every session when this command exits.
+        from .tmux_host import ensure_server
 
-        subprocess.run(["tmux", "set-option", "-t", session_name, "remain-on-exit", "on"], capture_output=True)
+        tmux_host = ensure_server()
+        has = subprocess.run(["tmux", "has-session", "-t", session_name], capture_output=True, text=True)
+        if has.returncode != 0:
+            res = subprocess.run(
+                ["tmux", "new-session", "-d", "-s", session_name, "-c", workspace, "bash", "-lc", launch_cmd],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"tmux new-session failed: {res.stderr.strip()}")
+
+            subprocess.run(["tmux", "set-option", "-t", session_name, "remain-on-exit", "on"], capture_output=True)
 
         # For TUI agents that don't take a positional prompt (kimi, opencode), poll until TUI is ready then paste
         spec = AGENT_BY_KEY.get(agent)
-        if task and not resume_cmd and spec and spec["prompt_mode"] == "send":
+        if has.returncode != 0 and task and not resume_cmd and spec and spec["prompt_mode"] == "send":
             paste_py = (
                 "import sys; sys.path.insert(0, '/root/orca-layerfs/src'); "
                 "from orca_layerfs.tuidrive import wait_and_deliver_prompt; "
@@ -591,6 +599,11 @@ class OrcaOrchestrator:
 
         with self._meta_lock:
             meta = self._read_meta()
+            previous = meta.get(session_name) or {}
+            # A resume passes task="" so the old prompt is not sent again. Keep the
+            # stored task and timestamp so the record stays the same conversation.
+            stored_task = task if task else str(previous.get("task") or "")
+            created = previous.get("created_at_ms") or _now_ms()
             meta[session_name] = {
                 "agent": agent,
                 "project": project,
@@ -599,12 +612,15 @@ class OrcaOrchestrator:
                 "team_id": team_id,
                 "task_id": task_id,
                 "role": role,
-                "task": task,
+                "task": stored_task,
                 "iso_dir": env_info.get("iso_dir", ""),
                 "mcp_config": env_info.get("mcp_config", ""),
-                "created_at_ms": _now_ms(),
+                "created_at_ms": created,
             }
             self._write_meta(meta)
+        from .tmux_host import remember_live
+
+        remember_live(session_name)
 
         return {
             "ok": True,
@@ -620,6 +636,7 @@ class OrcaOrchestrator:
             "linked_creds": env_info.get("linked_creds", []),
             "mcp_config": env_info.get("mcp_config", ""),
             "task": task,
+            "tmux_host": tmux_host,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
@@ -1472,8 +1489,38 @@ class OrcaOrchestrator:
         sp = self.spawn(agent=ag, project=project, branch=branch, task=prompt, auto_fork=False)
         return {"ok": True, "mode": "resumed_worktree", "session": sp["session"], "agent": ag, "spawn": sp}
 
+    def _latest_meta_for_branch(
+        self, project: str, branch: str, agent: str = ""
+    ) -> tuple[str, dict[str, Any]]:
+        """Newest sessions.json record for this worktree, optionally filtered by agent."""
+        best_id = ""
+        best: dict[str, Any] = {}
+        best_ts = -1
+        team_from: dict[str, Any] = {}
+        team_ts = -1
+        for sid, meta in self._read_meta().items():
+            if meta.get("project") != project or meta.get("branch") != branch:
+                continue
+            if agent and meta.get("agent") != agent:
+                continue
+            ts = int(meta.get("created_at_ms") or 0)
+            if meta.get("team_id") and ts >= team_ts:
+                team_from, team_ts = meta, ts
+            if ts >= best_ts:
+                best_id, best, best_ts = sid, meta, ts
+        if best and team_from and not best.get("team_id"):
+            best = dict(best)
+            for key in ("team_id", "role", "task_id"):
+                if not best.get(key) and team_from.get(key):
+                    best[key] = team_from[key]
+        return best_id, best
+
     def resume_branch(self, project: str, branch: str, agent: str = "") -> dict[str, Any]:
-        """Ensure an interactive agent tmux session is alive on an existing LayerFS worktree branch."""
+        """Ensure an interactive agent tmux session is alive on an existing LayerFS worktree branch.
+
+        Reuses the previous session name so the agent's isolated home (and ``--continue``)
+        still points at the conversation that was running when tmux died.
+        """
         sessions = self.list_sessions(include_dirty=False)
         live = next((s for s in sessions if s.get("project") == project and s.get("branch") == branch), None)
         if live:
@@ -1481,8 +1528,38 @@ class OrcaOrchestrator:
         ag = agent or self._infer_agent_from_branch(branch)
         if ag in ("orca", "shell"):
             ag = "agy"
-        sp = self.spawn(agent=ag, project=project, branch=branch, task="", auto_fork=False)
+        prev_id, prev = self._latest_meta_for_branch(project, branch, agent=ag if agent else "")
+        if not prev and agent:
+            prev_id, prev = self._latest_meta_for_branch(project, branch)
+        sp = self.spawn(
+            agent=ag,
+            project=project,
+            branch=branch,
+            task="",
+            auto_fork=False,
+            team_id=str(prev.get("team_id") or ""),
+            role=str(prev.get("role") or ""),
+            task_id=str(prev.get("task_id") or ""),
+            resume_cmd=self._continue_shell(ag),
+            session_override=prev_id,
+        )
         return {"ok": True, "mode": "resumed", "session": sp["session"], "agent": ag, "spawn": sp}
+
+    def _continue_shell(self, agent: str) -> str:
+        """Shell snippet that continues the agent's last cwd session, or starts a fresh one."""
+        spec = AGENT_BY_KEY.get(agent)
+        if not spec:
+            return ""
+        binary = shlex.quote(shutil.which(spec["bin"]) or spec["bin"])
+        if agent == "kimi":
+            return f"{binary} --yolo -c || exec {binary} --yolo"
+        if agent == "pi":
+            return f"{binary} --approve --continue || exec {binary} --approve"
+        if agent == "grok":
+            return f"{binary} --continue || exec {binary}"
+        if agent == "claude":
+            return f"{binary} --continue || exec {binary}"
+        return ""
     def send_input(self, session: str, text: str, enter: bool = True) -> dict[str, Any]:
         from .tuidrive import send_bracketed_paste
 
@@ -1521,12 +1598,15 @@ class OrcaOrchestrator:
                 arch = None
         subprocess.run(["tmux", "kill-session", "-t", session], capture_output=True)
         from .agentenv import cleanup_session_env
+        from .tmux_host import forget_live
+
         cleanup_session_env(self.home, session)
         with self._meta_lock:
             meta = self._read_meta()
             if session in meta:
                 del meta[session]
                 self._write_meta(meta)
+        forget_live(session)
         return {"ok": True, "session": session, "checkpoint": cp, "archive": arch}
 
     def checkpoint_session(self, session: str, message: str = "") -> dict[str, Any]:
@@ -1554,10 +1634,154 @@ class OrcaOrchestrator:
             author=smeta.get("agent", "agent"),
         )
 
+    def _record_running_sessions(self, sessions: list[dict[str, Any]]) -> None:
+        """Snapshot managed sessions that are actually on tmux.
+
+        A dead server makes ``list_sessions`` return nothing. That must not wipe
+        the live set, or the next heartbeat would have nothing to restore.
+        """
+        from .tmux_host import _session_names, default_tmux_server_pid, read_live_state, write_live_sessions
+
+        if not default_tmux_server_pid():
+            return
+        managed: list[str] = []
+        for item in sessions:
+            sid = str(item.get("id") or "")
+            if item.get("managed") and sid and sid not in managed:
+                managed.append(sid)
+        recorded = list(read_live_state().get("sessions") or [])
+        if not managed and recorded:
+            running = set(_session_names())
+            if any(name not in running for name in recorded):
+                return
+        write_live_sessions(managed)
+
+    def _heal_tmux(self) -> dict[str, Any] | None:
+        """Recreate the tmux server after the session bus proot is replaced.
+
+        Fast path: the server is already traced by the current session bus, so
+        the 4s hud poll only checks ``/proc``. Otherwise start the keeper on the
+        new bus and recreate the recorded live sessions, reusing their names so
+        an open ``tmux attach -t`` can reconnect. Historical rows in
+        sessions.json that were not on the server are left alone.
+        """
+        from .tmux_host import read_live_state, restore_candidates, restore_lock, server_is_stable
+
+        if server_is_stable() and not self._recorded_sessions_missing():
+            return None
+
+        with restore_lock():
+            return self._heal_tmux_locked()
+
+    def _recorded_sessions_missing(self) -> bool:
+        from .tmux_host import _session_names, default_tmux_server_pid, read_live_state, restore_candidates
+
+        state = read_live_state()
+        recorded = [str(name) for name in (state.get("sessions") or [])]
+        if not recorded:
+            return False
+        running = set(_session_names()) if default_tmux_server_pid() else set()
+        missing, _backoff = restore_candidates(
+            recorded,
+            set(self._read_meta()),
+            running,
+            retry_after_ms=int(state.get("retry_after_ms") or 0),
+            now_ms=_now_ms(),
+        )
+        return bool(missing)
+
+    def _heal_tmux_locked(self) -> dict[str, Any]:
+        from .tmux_host import (
+            _session_names,
+            clear_live_retry,
+            default_tmux_server_pid,
+            ensure_server,
+            mark_live_retry,
+            read_live_state,
+            restore_candidates,
+            server_is_stable,
+        )
+
+        server_pid = default_tmux_server_pid()
+        running = set(_session_names()) if server_pid else set()
+        state = read_live_state()
+        recorded = [str(name) for name in (state.get("sessions") or [])]
+        missing, backoff = restore_candidates(
+            recorded,
+            set(self._read_meta()),
+            running,
+            retry_after_ms=int(state.get("retry_after_ms") or 0),
+            now_ms=_now_ms(),
+        )
+        ensured: dict[str, Any] | None = None
+        if server_pid and running:
+            ensured = {
+                "ok": True,
+                "stable": server_is_stable(),
+                "mode": "already" if server_is_stable() else "unstable-kept",
+            }
+        else:
+            ensured = ensure_server()
+            running = set(_session_names())
+            missing, backoff = restore_candidates(
+                recorded,
+                set(self._read_meta()),
+                running,
+                retry_after_ms=int(read_live_state().get("retry_after_ms") or 0),
+                now_ms=_now_ms(),
+            )
+        if backoff or not missing:
+            return {"ok": True, "mode": "backoff" if backoff else str((ensured or {}).get("mode") or "ensured"), "ensured": ensured}
+
+        restored: list[str] = []
+        errors: list[dict[str, str]] = []
+        for name in missing:
+            smeta = self._read_meta().get(name) or {}
+            agent = str(smeta.get("agent") or "")
+            project = str(smeta.get("project") or "")
+            branch = str(smeta.get("branch") or "")
+            if not agent or not project or not branch:
+                errors.append({"session": name, "error": "missing agent, project, or branch"})
+                continue
+            try:
+                spawned = self.spawn(
+                    agent=agent,
+                    project=project,
+                    branch=branch,
+                    task="",
+                    auto_fork=False,
+                    team_id=str(smeta.get("team_id") or ""),
+                    role=str(smeta.get("role") or ""),
+                    task_id=str(smeta.get("task_id") or ""),
+                    resume_cmd=self._continue_shell(agent),
+                    session_override=name,
+                )
+            except Exception as exc:
+                errors.append({"session": name, "error": str(exc)})
+                continue
+            if spawned.get("ok") is False:
+                errors.append({"session": name, "error": str(spawned.get("error") or "spawn failed")})
+                continue
+            restored.append(name)
+        if errors:
+            mark_live_retry(20_000)
+        else:
+            clear_live_retry()
+        return {"ok": not errors, "mode": "revived", "restored": restored, "errors": errors, "ensured": ensured}
+
     def hud(self, log_telemetry: bool = False, include_dirty: bool = False) -> dict[str, Any]:
         """Single-shot ultra-fast JSON HUD payload (<40ms, zero pyarrow import on hot read path)."""
         t0 = time.perf_counter()
+        tmux_heal: dict[str, Any] | None = None
+        try:
+            tmux_heal = self._heal_tmux()
+        except Exception as exc:
+            tmux_heal = {"ok": False, "mode": "error", "error": str(exc)}
         sessions = self.list_sessions(include_dirty=include_dirty, log_telemetry=log_telemetry)
+        try:
+            self._record_running_sessions(sessions)
+        except Exception:
+            pass
         counts = {"total": len(sessions), "working": 0, "needs_you": 0, "idle": 0, "done": 0, "error": 0}
         active_by_agent: dict[str, int] = {}
         for s in sessions:
@@ -1661,6 +1885,7 @@ class OrcaOrchestrator:
             "commands": [c["cmd"] for c in ORCA_SLASH_COMMANDS],
             "skills": [s["name"] for s in local_skills],
             "telemetry": {"hot_ipc_bytes": tele_hot, "parquet_bytes": tele_pq},
+            "tmux": tmux_heal or {"ok": True, "mode": "stable"},
             "hud_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
         try:
