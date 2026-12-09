@@ -7,7 +7,7 @@ widget "orca hub" {
   background: background
 
   meta {
-    owl: 27
+    owl: 29
     description: "Pixel-art Orca × LayerFS-Arrow multi-agent command center with animated brand mascots"
     version: "1.0.0"
     license: "MIT"
@@ -23,6 +23,7 @@ widget "orca hub" {
   state tab = "sessions"
   state launchMode = "dispatch" persist
   state runStyle = "auto" persist
+  state showSkills = false
   state picked = ["agy", "kimi", "mcode", "grok"] persist
   state selProject = "" persist
   state selBranch = ""
@@ -53,6 +54,8 @@ widget "orca hub" {
   let graph = h.graph ?? {}
   let graphLanes = graph.lanes ?? []
   let activeLane = find(graphLanes, l => l.branch == selBranch) ?? (len(graphLanes) > 1 ? graphLanes[1] : first(graphLanes))
+  let slashCmds = h.commands ?? ["/plan", "/boost", "/grill-me", "/review", "/test", "/handoff", "/revert", "/publish"]
+  let localSkills = h.skills ?? []
   let workingCnt = counts.working ?? 0
   let askCnt = counts.needs_you ?? 0
   let idleCnt = counts.idle ?? 0
@@ -298,6 +301,26 @@ widget "orca hub" {
         rect(width - 2 * p - 1, 1, p * 2, p * 2, fill: red)
       } else if status == "done" {
         rect(width - 2 * p - 1, 1, p * 2, p * 2, fill: bright_green)
+      }
+    }
+  }
+
+  component SectionBar(num, title, metaText = "") {
+    Row {
+      gap: 6
+      align: center
+      Box {
+        width: 24
+        padding: [2, 2]
+        background: alpha(accent, 0.22)
+        border: 1
+        borderColor: alpha(accent, 0.65)
+        radius: 0
+        Text { text: num; font: pixelBold; fontSize: 7; color: accent; align: center; maxLines: 1 }
+      }
+      Text { text: title; font: pixelBold; fontSize: 9; color: foreground; weight: 1; maxLines: 1 }
+      if metaText != "" {
+        Text { text: metaText; font: pixel; fontSize: 7; color: accent; maxLines: 1 }
       }
     }
   }
@@ -835,20 +858,37 @@ widget "orca hub" {
                       Text { text: "SEND TO ${sendTarget}"; font: pixelBold; fontSize: 9; color: accent; weight: 1; maxLines: 1 }
                       Text { text: "CLOSE"; font: pixel; fontSize: 8; color: muted; onTap: sendTarget = "" }
                     }
-                    Row {
-                      gap: 6
-                      align: center
-                      Input {
-                        text: sendDraft
-                        placeholder: "command or prompt (or ^C)"
-                        onChange: sendDraft = value
-                        onSubmit: { run("orca-hub send ${sh(sendTarget)} ${sh(value)}"); sendDraft = ""; lastNotice = "Sent to ${sendTarget}"; refresh() }
-                        weight: 1
-                      }
-                      Button {
-                        text: "send"
-                        color: accent
-                        onTap: { run("orca-hub send ${sh(sendTarget)} ${sh(sendDraft)}"); sendDraft = ""; lastNotice = "Sent to ${sendTarget}"; refresh() }
+                    Box {
+                      fill: width
+                      padding: [8, 9]
+                      background: alpha(background, 0.92)
+                      border: 1
+                      borderColor: alpha(accent, 0.55)
+                      radius: 0
+                      Row {
+                        gap: 6
+                        align: center
+                        Text { text: ">"; font: pixelBold; fontSize: 11; color: accent; width: 10 }
+                        Input {
+                          text: sendDraft
+                          placeholder: "command or prompt (or ^C)"
+                          font: mono
+                          fontSize: 12
+                          color: foreground
+                          underline: false
+                          lines: 2
+                          onChange: sendDraft = value
+                          onSubmit: { run("orca-hub send ${sh(sendTarget)} ${sh(value)}"); sendDraft = ""; lastNotice = "Sent to ${sendTarget}"; refresh() }
+                          weight: 1
+                        }
+                        Box {
+                          width: 48
+                          padding: [6, 4]
+                          background: accent
+                          radius: 0
+                          onTap: { run("orca-hub send ${sh(sendTarget)} ${sh(sendDraft)}"); sendDraft = ""; lastNotice = "Sent to ${sendTarget}"; refresh() }
+                          Text { text: "SEND"; font: pixelBold; fontSize: 8; color: background; align: center }
+                        }
                       }
                     }
                   }
@@ -859,163 +899,293 @@ widget "orca hub" {
 
           // ==================== TAB 2: UNIFIED DISPATCH / FAN-OUT ====================
           else if tab == "launch" {
+            // Mode Switcher Card (clean equal-height 2-col row)
             Row {
               gap: 6
               Box {
                 weight: 1
-                padding: [8, 6]
-                background: launchMode == "dispatch" ? alpha(purple, 0.25) : alpha(surface, 0.9)
+                padding: [9, 6]
+                background: launchMode == "dispatch" ? alpha(purple, 0.22) : alpha(surface, 0.92)
                 border: launchMode == "dispatch" ? 2 : 1
                 borderColor: launchMode == "dispatch" ? bright_magenta : border
                 radius: 0
                 onTap: launchMode = "dispatch"
                 Column {
                   gap: 2
-                  Text { text: "AUTO DISPATCH"; font: pixelBold; fontSize: 9; color: launchMode == "dispatch" ? bright_magenta : muted; align: center }
-                  Text { text: "split roles + arrow bus"; font: mono; fontSize: 8; color: muted; align: center }
+                  Text { text: "AUTO DISPATCH"; font: pixelBold; fontSize: 9; color: launchMode == "dispatch" ? bright_magenta : muted; align: center; maxLines: 1 }
+                  Text { text: "DAG roles + arrow bus"; font: mono; fontSize: 8; color: muted; align: center; maxLines: 1 }
                 }
               }
               Box {
                 weight: 1
-                padding: [8, 6]
-                background: launchMode == "fanout" ? alpha(blue, 0.22) : alpha(surface, 0.9)
+                padding: [9, 6]
+                background: launchMode == "fanout" ? alpha(blue, 0.2) : alpha(surface, 0.92)
                 border: launchMode == "fanout" ? 2 : 1
                 borderColor: launchMode == "fanout" ? bright_blue : border
                 radius: 0
                 onTap: launchMode = "fanout"
                 Column {
                   gap: 2
-                  Text { text: "FAN-OUT"; font: pixelBold; fontSize: 9; color: launchMode == "fanout" ? bright_blue : muted; align: center }
-                  Text { text: "same prompt to all"; font: mono; fontSize: 8; color: muted; align: center }
+                  Text { text: "FAN-OUT"; font: pixelBold; fontSize: 9; color: launchMode == "fanout" ? bright_blue : muted; align: center; maxLines: 1 }
+                  Text { text: "same prompt to all"; font: mono; fontSize: 8; color: muted; align: center; maxLines: 1 }
                 }
               }
             }
 
-            Text { text: "1. SELECT AGENTS (MULTI-SELECT)"; font: pixelBold; fontSize: 10; color: accent }
+            SectionBar { num: "01"; title: "SELECT AGENTS"; metaText: "${len(picked)} / ${len(agents)} ON" }
 
             Grid {
               columns: 3
-              gap: 8
+              gap: 7
               for a in agents key a.key {
                 let isSel = contains(picked, a.key)
                 Box {
                   padding: [8, 6]
-                  background: isSel ? alpha(accent, 0.2) : alpha(surface, 0.9)
+                  background: isSel ? alpha(accent, 0.18) : alpha(surface, 0.92)
                   border: isSel ? 2 : 1
                   borderColor: isSel ? accent : border
                   radius: 0
                   onTap: picked = isSel ? picked.filter(x => x != a.key) : picked + [a.key]
                   Column {
-                    gap: 4
+                    gap: 3
                     align: center
-                    AgentMascot { agentKey: a.key; status: isSel ? "working" : "idle"; boxSize: 40; phase: hash(a.key) * 6 }
+                    AgentMascot { agentKey: a.key; status: isSel ? "working" : "idle"; boxSize: 38; phase: hash(a.key) * 6 }
                     Text { text: upper(a.label); font: pixelBold; fontSize: 8; color: isSel ? foreground : muted; align: center; maxLines: 1 }
-                    Text { text: isSel ? "[ ON ]" : (a.auth == true ? (a.active > 0 ? "${a.active} RUN" : "READY") : "NO AUTH"); font: pixel; fontSize: 7; color: isSel ? green : (a.auth == true ? bright_blue : muted); align: center }
+                    Text { text: isSel ? "[ ON ]" : (a.auth == true ? (a.active > 0 ? "${a.active} RUN" : "READY") : "NO AUTH"); font: pixel; fontSize: 7; color: isSel ? green : (a.auth == true ? bright_blue : muted); align: center; maxLines: 1 }
                   }
                 }
               }
             }
 
-            Text { text: "2. LAYERFS PROJECT (AUTO-FORK PER AGENT)"; font: pixelBold; fontSize: 10; color: accent }
-            Flow {
+            SectionBar { num: "02"; title: "LAYERFS WORKSPACE"; metaText: upper(selProject == "-" ? "RAW" : (activeProject == "" ? "NONE" : activeProject)) }
+
+            Grid {
+              columns: 2
               gap: 6
               for pr in projects key pr.name {
                 Box {
-                  padding: [6, 10]
-                  background: activeProject == pr.name ? accent : alpha(surface, 0.92)
+                  padding: [8, 8]
+                  background: activeProject == pr.name && selProject != "-" ? accent : alpha(surface, 0.92)
                   border: 1
-                  borderColor: activeProject == pr.name ? bright_foreground : border
+                  borderColor: activeProject == pr.name && selProject != "-" ? bright_foreground : border
                   radius: 0
                   onTap: selProject = pr.name
-                  Text { text: "${pr.name} (${pr.branch_count})"; font: pixelBold; fontSize: 9; color: activeProject == pr.name ? background : foreground }
+                  Row {
+                    gap: 4
+                    align: center
+                    Text { text: upper(pr.name); font: pixelBold; fontSize: 8; color: activeProject == pr.name && selProject != "-" ? background : foreground; weight: 1; maxLines: 1 }
+                    Text { text: "${pr.branch_count} BR"; font: pixel; fontSize: 7; color: activeProject == pr.name && selProject != "-" ? background : accent; maxLines: 1 }
+                  }
                 }
               }
               Box {
-                padding: [6, 10]
+                padding: [8, 8]
                 background: selProject == "-" ? accent : alpha(surface, 0.92)
                 border: 1
                 borderColor: selProject == "-" ? bright_foreground : border
                 radius: 0
                 onTap: selProject = "-"
-                Text { text: "RAW (~/)"; font: pixel; fontSize: 9; color: selProject == "-" ? background : muted }
+                Text { text: "RAW (~/)"; font: pixelBold; fontSize: 8; color: selProject == "-" ? background : muted; align: center; maxLines: 1 }
               }
             }
 
-            Text { text: launchMode == "dispatch" ? "3. GOAL (AUTO-SPLIT ACROSS SQUAD)" : "3. SHARED PROMPT (OPTIONAL)"; font: pixelBold; fontSize: 10; color: accent }
+            SectionBar { num: "03"; title: "COMMAND & GOAL COMPOSER"; metaText: launchMode == "dispatch" ? (runStyle == "plan_only" ? "DAG · PLAN" : "DAG · AUTO") : "FAN-OUT" }
+
+            // Beautified Pixel Goal Composer Card (with /commands + Skills Palette)
             Box {
               fill: width
-              padding: 8
-              background: alpha(surface, 0.92)
-              border: 1
-              borderColor: border
-              radius: 0
-              Input {
-                text: taskDraft
-                placeholder: launchMode == "dispatch" ? "e.g. build API, add unit tests, and update docs" : "leave blank for interactive TUI, or type task..."
-                onChange: taskDraft = value
-              }
-            }
-
-            if launchMode == "dispatch" {
-              Row {
-                gap: 6
-                Box {
-                  weight: 1
-                  padding: [6, 4]
-                  background: runStyle == "auto" ? alpha(green, 0.2) : alpha(surface, 0.9)
-                  border: 1
-                  borderColor: runStyle == "auto" ? green : border
-                  radius: 0
-                  onTap: runStyle = "auto"
-                  Text { text: "AUTO-RUN WAVE 1"; font: pixelBold; fontSize: 8; color: runStyle == "auto" ? green : muted; align: center }
-                }
-                Box {
-                  weight: 1
-                  padding: [6, 4]
-                  background: runStyle == "plan_only" ? alpha(yellow, 0.2) : alpha(surface, 0.9)
-                  border: 1
-                  borderColor: runStyle == "plan_only" ? yellow : border
-                  radius: 0
-                  onTap: runStyle = "plan_only"
-                  Text { text: "REVIEW PLAN FIRST"; font: pixelBold; fontSize: 8; color: runStyle == "plan_only" ? yellow : muted; align: center }
-                }
-              }
-            }
-
-            Box {
-              fill: width
-              padding: 14
-              background: len(picked) > 0 ? accent : surface
+              background: alpha(surface, 0.96)
               border: 2
-              borderColor: len(picked) > 0 ? bright_foreground : border
+              borderColor: alpha(accent, 0.72)
               radius: 0
-              onTap: {
-                if len(picked) > 0 {
-                  let projArg = selProject == "-" ? "" : activeProject
-                  if launchMode == "dispatch" && trim(taskDraft) != "" {
-                    if runStyle == "plan_only" {
-                      run("orca-hub dispatch --goal ${sh(trim(taskDraft))} --agents ${sh(join(picked, ","))} --project ${sh(projArg)} --plan-only")
-                      lastNotice = "DAG plan ready on Task Board — review & tap START WAVE 1"
-                    } else {
-                      run("orca-hub dispatch --goal ${sh(trim(taskDraft))} --agents ${sh(join(picked, ","))} --project ${sh(projArg)}")
-                      lastNotice = "Auto-dispatched DAG to ${len(picked)} agents (${join(picked, ", ")})"
-                      tab = "sessions"
-                    }
-                  } else {
-                    run("orca-hub fanout --agents ${sh(join(picked, ","))} --project ${sh(projArg)} --task ${sh(taskDraft)}")
-                    lastNotice = "Launched ${len(picked)} agents in parallel (${join(picked, ", ")})"
-                    tab = "sessions"
-                  }
-                  taskDraft = ""
-                  refresh()
+              Column {
+                gap: 0
+                // Top signature full-width 4-band pixel color bar
+                Canvas {
+                  fill: width
+                  height: 4
+                  rect(0, 0, width * 0.40, 4, fill: accent)
+                  rect(width * 0.40 + 3, 0, width * 0.24 - 3, 4, fill: purple)
+                  rect(width * 0.64 + 3, 0, width * 0.20 - 3, 4, fill: cyan)
+                  rect(width * 0.84 + 3, 0, width * 0.16 - 3, 4, fill: green)
                 }
-              }
-              Text {
-                text: len(picked) > 0 ? (launchMode == "dispatch" ? (runStyle == "plan_only" ? "[ >> PLAN DAG ON BOARD (${len(picked)}) ]" : "[ >> AUTO-DISPATCH TO ${len(picked)} AGENTS ]") : "[ >> FAN-OUT TO ${len(picked)} AGENTS ]") : "SELECT AT LEAST ONE AGENT"
-                font: pixelBold
-                fontSize: 10
-                color: len(picked) > 0 ? background : muted
-                align: center
+
+                Column {
+                  gap: 9
+                  padding: 11
+
+                  // Composer toolbar header
+                  Row {
+                    gap: 6
+                    align: center
+                    Text { text: "ORCA PROMPT // /CMD & SKILLS"; font: pixelBold; fontSize: 8; color: accent; weight: 1; maxLines: 1 }
+                    Box {
+                      width: 68
+                      padding: [3, 4]
+                      background: showSkills ? alpha(purple, 0.3) : alpha(background, 0.7)
+                      border: 1
+                      borderColor: showSkills ? bright_magenta : border
+                      radius: 0
+                      onTap: showSkills = !showSkills
+                      Text { text: showSkills ? "SKILLS ^" : "SKILLS (${len(localSkills)})"; font: pixelBold; fontSize: 7; color: showSkills ? bright_magenta : muted; align: center; maxLines: 1 }
+                    }
+                    if trim(taskDraft) != "" {
+                      Box {
+                        width: 38
+                        padding: [3, 3]
+                        background: alpha(red, 0.18)
+                        border: 1
+                        borderColor: alpha(red, 0.5)
+                        radius: 0
+                        onTap: taskDraft = ""
+                        Text { text: "CLR"; font: pixelBold; fontSize: 7; color: red; align: center; maxLines: 1 }
+                      }
+                    }
+                  }
+
+                  // Recessed frameless multi-line terminal input well
+                  Box {
+                    fill: width
+                    padding: [10, 11]
+                    background: alpha(background, 0.94)
+                    border: 1
+                    borderColor: alpha(accent, 0.55)
+                    radius: 0
+                    Row {
+                      gap: 8
+                      align: top
+                      Text { text: ">"; font: pixelBold; fontSize: 12; color: accent; width: 12; padding: [0, 2, 0, 0] }
+                      Input {
+                        text: taskDraft
+                        placeholder: "/plan /boost /skill:... describe your goal"
+                        font: mono
+                        fontSize: 13
+                        color: foreground
+                        underline: false
+                        lines: 4
+                        onChange: taskDraft = value
+                        weight: 1
+                      }
+                    }
+                  }
+
+                  // Tidy 4-column Orca Slash Command Bar (preserved in goal & brief)
+                  Grid {
+                    columns: 4
+                    gap: 5
+                    for cmd in slashCmds.take(8) key cmd {
+                      let active = contains(taskDraft, cmd)
+                      Box {
+                        padding: [5, 3]
+                        background: active ? alpha(accent, 0.25) : alpha(background, 0.72)
+                        border: 1
+                        borderColor: active ? accent : alpha(border, 0.85)
+                        radius: 0
+                        onTap: taskDraft = active ? trim(replace(taskDraft, cmd, "")) : (trim(taskDraft) == "" ? "${cmd} " : "${trim(taskDraft)} ${cmd} ")
+                        Text { text: cmd; font: pixelBold; fontSize: 7; color: active ? accent : foreground; align: center; maxLines: 1 }
+                      }
+                    }
+                  }
+
+                  // Expandable Local Skills Drawer (inserts /skill:<name>)
+                  if showSkills && len(localSkills) > 0 {
+                    Box {
+                      fill: width
+                      padding: 8
+                      background: alpha(background, 0.75)
+                      border: 1
+                      borderColor: alpha(purple, 0.5)
+                      radius: 0
+                      Column {
+                        gap: 6
+                        Text { text: "LOCAL SKILLS (TAP TO INSERT /skill:<name>):"; font: pixelBold; fontSize: 7; color: bright_magenta }
+                        Grid {
+                          columns: 2
+                          gap: 5
+                          for sk in localSkills.take(12) key sk {
+                            let tag = "/skill:${sk}"
+                            let on = contains(taskDraft, tag)
+                            Box {
+                              padding: [6, 5]
+                              background: on ? alpha(purple, 0.3) : alpha(surface, 0.9)
+                              border: 1
+                              borderColor: on ? bright_magenta : border
+                              radius: 0
+                              onTap: taskDraft = on ? trim(replace(taskDraft, tag, "")) : (trim(taskDraft) == "" ? "${tag} " : "${trim(taskDraft)} ${tag} ")
+                              Text { text: sk; font: mono; fontSize: 9; color: on ? bright_magenta : foreground; align: center; maxLines: 1 }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  // Execution style toggle inside composer
+                  if launchMode == "dispatch" {
+                    Row {
+                      gap: 6
+                      Box {
+                        weight: 1
+                        padding: [7, 4]
+                        background: runStyle == "auto" ? alpha(green, 0.18) : alpha(background, 0.7)
+                        border: 1
+                        borderColor: runStyle == "auto" ? green : border
+                        radius: 0
+                        onTap: runStyle = "auto"
+                        Text { text: "AUTO-RUN W1"; font: pixelBold; fontSize: 8; color: runStyle == "auto" ? green : muted; align: center; maxLines: 1 }
+                      }
+                      Box {
+                        weight: 1
+                        padding: [7, 4]
+                        background: runStyle == "plan_only" ? alpha(yellow, 0.18) : alpha(background, 0.7)
+                        border: 1
+                        borderColor: runStyle == "plan_only" ? yellow : border
+                        radius: 0
+                        onTap: runStyle = "plan_only"
+                        Text { text: "REVIEW PLAN"; font: pixelBold; fontSize: 8; color: runStyle == "plan_only" ? yellow : muted; align: center; maxLines: 1 }
+                      }
+                    }
+                  }
+
+                  // Primary Launch CTA button
+                  Box {
+                    fill: width
+                    padding: 13
+                    background: len(picked) > 0 ? accent : alpha(background, 0.7)
+                    border: 2
+                    borderColor: len(picked) > 0 ? bright_foreground : border
+                    radius: 0
+                    onTap: {
+                      if len(picked) > 0 {
+                        let projArg = selProject == "-" ? "" : activeProject
+                        if launchMode == "dispatch" && trim(taskDraft) != "" {
+                          if runStyle == "plan_only" || contains(taskDraft, "/plan") {
+                            run("orca-hub dispatch --goal ${sh(trim(taskDraft))} --agents ${sh(join(picked, ","))} --project ${sh(projArg)} --plan-only")
+                            lastNotice = "DAG plan ready on Task Board — review & tap START W1"
+                          } else {
+                            run("orca-hub dispatch --goal ${sh(trim(taskDraft))} --agents ${sh(join(picked, ","))} --project ${sh(projArg)}")
+                            lastNotice = "Auto-dispatched DAG to ${len(picked)} agents (${join(picked, ", ")})"
+                            tab = "sessions"
+                          }
+                        } else {
+                          run("orca-hub fanout --agents ${sh(join(picked, ","))} --project ${sh(projArg)} --task ${sh(taskDraft)}")
+                          lastNotice = "Launched ${len(picked)} agents in parallel (${join(picked, ", ")})"
+                          tab = "sessions"
+                        }
+                        taskDraft = ""
+                        refresh()
+                      }
+                    }
+                    Text {
+                      text: len(picked) > 0 ? (launchMode == "dispatch" ? (runStyle == "plan_only" || contains(taskDraft, "/plan") ? "[ >> PLAN DAG ON BOARD (${len(picked)}) ]" : "[ >> AUTO-DISPATCH TO ${len(picked)} AGENTS ]") : "[ >> FAN-OUT TO ${len(picked)} AGENTS ]") : "SELECT AT LEAST ONE AGENT"
+                      font: pixelBold
+                      fontSize: 10
+                      color: len(picked) > 0 ? background : muted
+                      align: center
+                      maxLines: 1
+                    }
+                  }
+                }
               }
             }
 
@@ -1107,41 +1277,58 @@ widget "orca hub" {
                     }
                   }
                 }
-                Row {
-                  gap: 6
-                  align: center
-                  Input {
-                    text: busDraft
-                    placeholder: "message teammates (wakes idle agents)..."
-                    onChange: busDraft = value
-                    onSubmit: {
-                      if trim(value) != "" {
-                        if busTo == "all" {
-                          run("orca-hub say ${sh(trim(value))} --from user --poke")
-                        } else {
-                          run("orca-hub dm ${sh(busTo)} ${sh(trim(value))} --from user --poke")
+                Box {
+                  fill: width
+                  padding: [8, 9]
+                  background: alpha(background, 0.94)
+                  border: 1
+                  borderColor: alpha(purple, 0.55)
+                  radius: 0
+                  Row {
+                    gap: 6
+                    align: center
+                    Text { text: ">"; font: pixelBold; fontSize: 11; color: bright_magenta; width: 10 }
+                    Input {
+                      text: busDraft
+                      placeholder: "message teammates (wakes idle agents)..."
+                      font: mono
+                      fontSize: 12
+                      color: foreground
+                      underline: false
+                      lines: 2
+                      onChange: busDraft = value
+                      onSubmit: {
+                        if trim(value) != "" {
+                          if busTo == "all" {
+                            run("orca-hub say ${sh(trim(value))} --from user --poke")
+                          } else {
+                            run("orca-hub dm ${sh(busTo)} ${sh(trim(value))} --from user --poke")
+                          }
+                          lastNotice = "Posted to @${busTo} on Arrow bus"
+                          busDraft = ""
+                          refresh()
                         }
-                        lastNotice = "Posted to @${busTo} on Arrow bus"
-                        busDraft = ""
-                        refresh()
                       }
+                      weight: 1
                     }
-                    weight: 1
-                  }
-                  Button {
-                    text: "post"
-                    color: accent
-                    onTap: {
-                      if trim(busDraft) != "" {
-                        if busTo == "all" {
-                          run("orca-hub say ${sh(trim(busDraft))} --from user --poke")
-                        } else {
-                          run("orca-hub dm ${sh(busTo)} ${sh(trim(busDraft))} --from user --poke")
+                    Box {
+                      width: 48
+                      padding: [6, 4]
+                      background: accent
+                      radius: 0
+                      onTap: {
+                        if trim(busDraft) != "" {
+                          if busTo == "all" {
+                            run("orca-hub say ${sh(trim(busDraft))} --from user --poke")
+                          } else {
+                            run("orca-hub dm ${sh(busTo)} ${sh(trim(busDraft))} --from user --poke")
+                          }
+                          lastNotice = "Posted to @${busTo} on Arrow bus"
+                          busDraft = ""
+                          refresh()
                         }
-                        lastNotice = "Posted to @${busTo} on Arrow bus"
-                        busDraft = ""
-                        refresh()
                       }
+                      Text { text: "POST"; font: pixelBold; fontSize: 8; color: background; align: center }
                     }
                   }
                 }
@@ -1212,7 +1399,7 @@ widget "orca hub" {
                 gap: 8
                 Row {
                   align: center
-                  Text { text: "WORKTREE TRAJECTORY // ${upper(graph.project ?? "NONE")}"; font: pixelBold; fontSize: 10; color: accent; weight: 1; maxLines: 1 }
+                  Text { text: "WORKTREE GRAPH // ${upper(graph.project ?? "NONE")}"; font: pixelBold; fontSize: 9; color: accent; weight: 1; maxLines: 1 }
                   Text { text: "${len(graphLanes)} LANES"; font: pixel; fontSize: 8; color: bright_blue }
                 }
 
@@ -1390,37 +1577,69 @@ widget "orca hub" {
                     }
                   }
 
-                  // Inline Append Follow-Up Prompt (works even if agent stopped: auto-resumes worktree!)
+                  // Inline Append Follow-Up Prompt (recessed terminal well + quick /cmd chips)
                   Column {
-                    gap: 4
-                    Text { text: "APPEND FOLLOW-UP PROMPT TO ${upper(activeLane.branch)}:"; font: pixelBold; fontSize: 8; color: bright_magenta }
-                    Row {
-                      gap: 6
-                      align: center
-                      Input {
-                        text: appendDraft
-                        placeholder: "追加提示词 (send to live or auto-resume)..."
-                        onChange: appendDraft = value
-                        onSubmit: {
-                          if trim(value) != "" {
-                            run("orca-hub append ${sh(activeLane.project)} ${sh(activeLane.branch)} ${sh(trim(value))} --agent ${sh(activeLane.agent)}")
-                            lastNotice = "Appended prompt to ${activeLane.branch}"
-                            appendDraft = ""
-                            refresh()
+                    gap: 6
+                    Text { text: "APPEND PROMPT TO ${upper(activeLane.branch)}:"; font: pixelBold; fontSize: 8; color: bright_magenta }
+                    Box {
+                      fill: width
+                      padding: [8, 9]
+                      background: alpha(background, 0.92)
+                      border: 1
+                      borderColor: alpha(purple, 0.55)
+                      radius: 0
+                      Row {
+                        gap: 6
+                        align: center
+                        Text { text: ">"; font: pixelBold; fontSize: 12; color: bright_magenta; width: 10 }
+                        Input {
+                          text: appendDraft
+                          placeholder: "/test /handoff 追加提示词..."
+                          font: mono
+                          fontSize: 12
+                          color: foreground
+                          underline: false
+                          lines: 2
+                          onChange: appendDraft = value
+                          onSubmit: {
+                            if trim(value) != "" {
+                              run("orca-hub append ${sh(activeLane.project)} ${sh(activeLane.branch)} ${sh(trim(value))} --agent ${sh(activeLane.agent)}")
+                              lastNotice = "Appended prompt to ${activeLane.branch}"
+                              appendDraft = ""
+                              refresh()
+                            }
                           }
+                          weight: 1
                         }
-                        weight: 1
-                      }
-                      Button {
-                        text: "send"
-                        color: accent
-                        onTap: {
-                          if trim(appendDraft) != "" {
-                            run("orca-hub append ${sh(activeLane.project)} ${sh(activeLane.branch)} ${sh(trim(appendDraft))} --agent ${sh(activeLane.agent)}")
-                            lastNotice = "Appended prompt to ${activeLane.branch}"
-                            appendDraft = ""
-                            refresh()
+                        Box {
+                          width: 48
+                          padding: [6, 4]
+                          background: accent
+                          radius: 0
+                          onTap: {
+                            if trim(appendDraft) != "" {
+                              run("orca-hub append ${sh(activeLane.project)} ${sh(activeLane.branch)} ${sh(trim(appendDraft))} --agent ${sh(activeLane.agent)}")
+                              lastNotice = "Appended prompt to ${activeLane.branch}"
+                              appendDraft = ""
+                              refresh()
+                            }
                           }
+                          Text { text: "SEND"; font: pixelBold; fontSize: 8; color: background; align: center }
+                        }
+                      }
+                    }
+                    Grid {
+                      columns: 4
+                      gap: 5
+                      for qc in ["/test", "/review", "/handoff", "/publish"] key qc {
+                        Box {
+                          padding: [4, 3]
+                          background: alpha(background, 0.72)
+                          border: 1
+                          borderColor: border
+                          radius: 0
+                          onTap: appendDraft = trim(appendDraft) == "" ? "${qc} " : "${trim(appendDraft)} ${qc} "
+                          Text { text: qc; font: pixelBold; fontSize: 7; color: muted; align: center; maxLines: 1 }
                         }
                       }
                     }

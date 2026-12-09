@@ -15,7 +15,13 @@ from orca_layerfs.arrow_store import ArrowLayerFS
 from orca_layerfs.board import ArrowTaskBoard
 from orca_layerfs.bus import ArrowMessageBus
 from orca_layerfs.carry import convert_session, read_claude_jsonl, read_codex_jsonl
-from orca_layerfs.dispatcher import build_fast_plan, extract_subtasks, render_agent_brief
+from orca_layerfs.dispatcher import (
+    build_fast_plan,
+    discover_skills,
+    extract_subtasks,
+    parse_goal_directives,
+    render_agent_brief,
+)
 from orca_layerfs.mcp_server import TOOLS_SPEC, _fast_batch_search, _fast_run_checks
 from orca_layerfs.memory import SharedMemory
 from orca_layerfs.telemetry import ArrowTelemetry
@@ -294,6 +300,48 @@ class TestArrowLayerFS(unittest.TestCase):
         self.assertEqual(r2["action"], "step_back_parent")
         self.assertEqual(r2["commit"], c0)
         self.assertEqual((ws / "src" / "app.py").read_text(encoding="utf-8"), "print('v1')\n")
+
+    def test_slash_commands_and_skills_preserved(self) -> None:
+        skills = discover_skills(limit=24)
+        sample_skill = skills[0]["name"] if skills else "code-review"
+        goal = f"/plan /boost /skill:{sample_skill} /custom-cmd optimize src/app.py using /root/demo/file.py"
+        d = parse_goal_directives(goal)
+        self.assertTrue(d["force_plan_only"])
+        self.assertTrue(d["boost_mode"])
+        self.assertIn("/plan", d["commands"])
+        self.assertIn("/boost", d["commands"])
+        self.assertIn(f"/skill:{sample_skill}", d["commands"])
+        self.assertIn("/custom-cmd", d["commands"])
+        # File paths must NOT be treated as slash commands or stripped from clean_body
+        self.assertNotIn("/root", d["commands"])
+        self.assertIn("src/app.py", d["clean_body"])
+        self.assertIn("/root/demo/file.py", d["clean_body"])
+        if skills:
+            self.assertTrue(any(s["name"] == sample_skill for s in d["skills"]))
+
+        plan = build_fast_plan(goal, ["claude", "codex"])
+        self.assertEqual(len(plan), 2)
+        self.assertIn("/boost", plan[0]["subtask"])
+        self.assertIn(f"/skill:{sample_skill}", plan[0]["subtask"])
+        # /boost enables wave 2 dependency for QA-TESTS on CORE
+        self.assertEqual(plan[1]["depends_on"], ["T1"])
+
+        my_entry = {**plan[0], "branch": "t-cmd-claude", "wave": 1}
+        mate_entry = {**plan[1], "branch": "t-cmd-codex", "wave": 2}
+        brief_md, init_prompt = render_agent_brief(
+            team_id="t-cmd",
+            goal=goal,
+            my_entry=my_entry,
+            roster=[my_entry, mate_entry],
+            project="demo",
+            branch="t-cmd-claude",
+            workspace=str(self.src_dir),
+        )
+        self.assertIn("Requested Slash Commands & Skills", brief_md)
+        self.assertIn("/plan", brief_md)
+        self.assertIn("/boost", init_prompt)
+        if skills:
+            self.assertIn("SKILL.md", brief_md)
 
 
 if __name__ == "__main__":

@@ -8,10 +8,101 @@ message-bus collaboration instructions.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+from pathlib import Path
 from typing import Any
+
+# Built-in Orca & workflow slash commands recognized in the Goal Composer
+ORCA_SLASH_COMMANDS: list[dict[str, str]] = [
+    {"cmd": "/plan", "desc": "Build DAG plan on board for review before launching"},
+    {"cmd": "/boost", "desc": "Deep multi-perspective verification & review wave"},
+    {"cmd": "/grill-me", "desc": "Audit ambiguities and edge cases before coding"},
+    {"cmd": "/review", "desc": "Code audit & diff review focus"},
+    {"cmd": "/test", "desc": "Run & expand tests via fast_run_checks"},
+    {"cmd": "/handoff", "desc": "Auto-checkpoint LayerFS & hand off commit on bus"},
+    {"cmd": "/revert", "desc": "Prepare safe rollback checkpoint before edits"},
+    {"cmd": "/publish", "desc": "3-way merge verified branch back to main"},
+]
+
+SKILL_SEARCH_DIRS = [
+    "~/.agents/skills",
+    "~/.claude/skills",
+    "~/.gemini/antigravity-cli/builtin/skills",
+    "~/.minimax/.builtin-skills",
+]
+
+
+def discover_skills(limit: int = 24) -> list[dict[str, str]]:
+    """Fast scan of locally installed SKILL.md folders across agent homes."""
+    seen: set[str] = set()
+    found: list[dict[str, str]] = []
+    for raw_dir in SKILL_SEARCH_DIRS:
+        base = Path(raw_dir).expanduser()
+        if not base.is_dir():
+            continue
+        try:
+            for entry in sorted(os.scandir(base), key=lambda e: e.name):
+                if not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                skill_md = Path(entry.path) / "SKILL.md"
+                if skill_md.is_file() and entry.name not in seen:
+                    seen.add(entry.name)
+                    found.append({"name": entry.name, "path": str(skill_md)})
+                    if len(found) >= limit:
+                        return found
+        except OSError:
+            continue
+    return found
+
+
+def parse_goal_directives(goal: str) -> dict[str, Any]:
+    """Parse & preserve slash commands (`/plan`, `/boost`, `/grill-me`, `/skill:foo`, etc.).
+
+    Only matches standalone whitespace-delimited slash tokens so file paths like
+    `src/app.py` or `/root/demo/file.py` are never mangled or misparsed.
+    """
+    raw = goal.strip()
+    tokens = re.findall(r"(?:^|\s)(/(?:skill:)?[A-Za-z0-9_-]+)(?=\s|$)", raw)
+    commands: list[str] = []
+    skill_names: list[str] = []
+    known_cmds = {c["cmd"].lower() for c in ORCA_SLASH_COMMANDS} | {"/grill", "/checkpoint", "/carry", "/fanout", "/dispatch"}
+    installed = {s["name"].lower(): s for s in discover_skills(limit=60)}
+
+    for tok in tokens:
+        low = tok.lower()
+        if low.startswith("/skill:"):
+            sname = low[len("/skill:") :]
+            skill_names.append(sname)
+            commands.append(tok)
+        elif low in known_cmds:
+            commands.append(low)
+        elif low[1:] in installed:
+            skill_names.append(low[1:])
+            commands.append(tok)
+        else:
+            # Preserve unknown slash commands verbatim too so target agents can handle them natively
+            commands.append(tok)
+
+    matched_skills = [installed[s] for s in skill_names if s in installed]
+    # Cleaned goal text for clause splitting (while keeping full raw goal + commands + file paths preserved!)
+    clean_body = re.sub(r"(?:^|\s)/(?:skill:)?[A-Za-z0-9_-]+(?=\s|$)", " ", raw)
+    clean_body = re.sub(r"\s+", " ", clean_body).strip() or raw
+    return {
+        "raw_goal": raw,
+        "clean_body": clean_body,
+        "commands": list(dict.fromkeys(commands)),
+        "skills": matched_skills,
+        "force_plan_only": "/plan" in commands,
+        "boost_mode": "/boost" in commands,
+        "grill_mode": "/grill-me" in commands or "/grill" in commands,
+        "review_mode": "/review" in commands,
+        "test_mode": "/test" in commands,
+        "auto_handoff": "/handoff" in commands,
+        "auto_publish": "/publish" in commands,
+    }
 
 # Default role templates ordered by squad size / specialization
 ROLE_TEMPLATES: list[tuple[str, str]] = [
@@ -69,9 +160,30 @@ def build_fast_plan(
     if not clean_agents:
         return []
 
-    clauses = extract_subtasks(goal, len(clean_agents))
+    directives = parse_goal_directives(goal)
+    clean_goal = directives["clean_body"]
+    cmd_prefix = (" ".join(directives["commands"]) + " ") if directives["commands"] else ""
+
+    clauses = extract_subtasks(clean_goal, len(clean_agents))
     top_dirs = sorted({p.split("/")[0] for p in (project_files or []) if "/" in p})[:8]
     repo_hint = f" (repo dirs: {', '.join(top_dirs)})" if top_dirs else ""
+
+    directive_notes: list[str] = []
+    if directives["boost_mode"]:
+        directive_notes.append("Deep verification mode (/boost): cross-check edge cases and performance.")
+    if directives["grill_mode"]:
+        directive_notes.append("Clarify assumptions and edge cases explicitly (/grill-me) before major edits.")
+    if directives["test_mode"]:
+        directive_notes.append("Prioritize writing and running verification tests via fast_run_checks (/test).")
+    if directives["review_mode"]:
+        directive_notes.append("Perform a thorough code & security review (/review).")
+    if directives["auto_handoff"]:
+        directive_notes.append("Use `orca-hub handoff` to pass your verified LayerFS commit to teammates.")
+    if directives["auto_publish"]:
+        directive_notes.append("Run `layerfs_publish` once verification passes.")
+    for sk in directives["skills"]:
+        directive_notes.append(f"Follow skill `{sk['name']}` ({sk['path']}).")
+    extra_hint = (" " + " ".join(directive_notes)) if directive_notes else ""
 
     plan: list[dict[str, Any]] = []
     if len(clauses) >= len(clean_agents):
@@ -87,7 +199,9 @@ def build_fast_plan(
                 "title": my_clauses[0][:56],
                 "depends_on": [],
                 "files_scope": [],
-                "subtask": f"Own and complete this part of the goal{repo_hint}: {joined}. Full goal context: {goal}",
+                "commands": directives["commands"],
+                "skills": directives["skills"],
+                "subtask": f"{cmd_prefix}Own and complete this part of the goal{repo_hint}: {joined}.{extra_hint} Full goal context: {goal}",
             })
         return plan
 
@@ -107,9 +221,9 @@ def build_fast_plan(
         tid = f"T{idx + 1}"
         if role_name == "CORE" and not core_tid:
             core_tid = tid
-        clause = clauses[idx] if idx < len(clauses) else goal
-        subtask = tmpl.format(clause=clause) + repo_hint
-        if len(clauses) > 0 and clause != goal:
+        clause = clauses[idx] if idx < len(clauses) else clean_goal
+        subtask = cmd_prefix + tmpl.format(clause=clause) + repo_hint + extra_hint
+        if len(clauses) > 0 and clause != clean_goal:
             subtask += f" (Overall goal: {goal})"
         plan.append({
             "task_id": tid,
@@ -118,11 +232,13 @@ def build_fast_plan(
             "title": f"[{role_name}] {clause[:46]}",
             "depends_on": [],
             "files_scope": [],
+            "commands": directives["commands"],
+            "skills": directives["skills"],
             "subtask": subtask,
         })
 
-    # Wire Wave 2 dependency when there are >= 3 agents and a CORE task exists
-    if core_tid and len(plan) >= 3:
+    # Wire Wave 2 dependency when there are >= 3 agents (or /boost with >= 2 agents) and a CORE task exists
+    if core_tid and (len(plan) >= 3 or (directives["boost_mode"] and len(plan) >= 2)):
         for item in plan:
             if item["role"] in ("QA-TESTS", "REVIEW-DOCS") and item["task_id"] != core_tid:
                 item["depends_on"] = [core_tid]
@@ -207,6 +323,15 @@ def render_agent_brief(
     deps = ", ".join(my_entry.get("depends_on") or []) or "none"
 
     extra_sections = []
+    cmds = my_entry.get("commands") or []
+    skills = my_entry.get("skills") or []
+    if cmds or skills:
+        sec_lines = ["## Requested Slash Commands & Skills"]
+        if cmds:
+            sec_lines.append(f"- Active directives: `{' '.join(cmds)}`")
+        for sk in skills:
+            sec_lines.append(f"- Skill `{sk['name']}`: read `{sk['path']}` before starting")
+        extra_sections.append("\n".join(sec_lines))
     if ws_snapshot:
         extra_sections.append(f"## Workspace Snapshot\n{ws_snapshot}")
     if memory_digest:

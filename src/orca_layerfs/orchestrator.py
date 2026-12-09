@@ -623,7 +623,7 @@ class OrcaOrchestrator:
         plan_only: bool = False,
     ) -> dict[str, Any]:
         """Decompose goal into a DAG Task Board, post squad plan on Arrow Bus, and launch Wave 1 (unless plan_only)."""
-        from .dispatcher import build_fast_plan, build_llm_plan
+        from .dispatcher import build_fast_plan, build_llm_plan, parse_goal_directives
 
         t0 = time.perf_counter()
         clean_agents = [a.strip().lower() for a in agents if a.strip()]
@@ -631,6 +631,10 @@ class OrcaOrchestrator:
             raise ValueError("at least one agent must be specified")
         if not goal.strip():
             raise ValueError("goal must not be empty")
+
+        directives = parse_goal_directives(goal)
+        if directives["force_plan_only"]:
+            plan_only = True
 
         project_files: list[str] = []
         if project:
@@ -662,6 +666,8 @@ class OrcaOrchestrator:
                 "subtask": item["subtask"],
                 "depends_on": item.get("depends_on") or [],
                 "files_scope": item.get("files_scope") or [],
+                "commands": item.get("commands") or directives["commands"],
+                "skills": item.get("skills") or directives["skills"],
                 "branch": br,
             })
 
@@ -1232,7 +1238,10 @@ class OrcaOrchestrator:
                 }
             except Exception:
                 pass
+        from .dispatcher import ORCA_SLASH_COMMANDS, discover_skills
+
         graph = self.build_worktree_graph(sessions)
+        local_skills = discover_skills(limit=12)
         payload = {
             "ts_ms": _now_ms(),
             "counts": counts,
@@ -1242,6 +1251,8 @@ class OrcaOrchestrator:
             "bus": {"count": len(bus_recent), "recent": bus_recent},
             "board": board_snap,
             "graph": graph,
+            "commands": [c["cmd"] for c in ORCA_SLASH_COMMANDS],
+            "skills": [s["name"] for s in local_skills],
             "telemetry": {"hot_ipc_bytes": tele_hot, "parquet_bytes": tele_pq},
             "hud_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
