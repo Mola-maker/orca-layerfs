@@ -645,6 +645,37 @@ class TestLayerFSFullMatrix(unittest.TestCase):
         self.assertEqual(cont["continued"]["session"], "orca-next")
         m_cont.assert_called_once()
 
+    # 14. Auto-Reaper idle timer tracking, working preservation, and pressure reclaim
+    def test_14_auto_reaper_idle_duration_and_pressure_reclaim(self) -> None:
+        import time
+        orca = OrcaOrchestrator(home=self.home)
+        orca.store.init_project("proj", self.repo)
+        orca.store.fork_branch("proj", "b-work")
+        orca.store.fork_branch("proj", "b-idle")
+
+        now_ms = int(time.time() * 1000)
+        orca._write_meta({
+            "s-work": {"agent": "pi", "project": "proj", "branch": "b-work", "created_at_ms": now_ms - 900_000},
+            "s-idle": {"agent": "kimi", "project": "proj", "branch": "b-idle", "created_at_ms": now_ms - 900_000},
+        })
+        # Pre-seed s-idle as having been idle for 15 minutes (> default 10m)
+        orca.reaper._write_idle_map({"s-idle": now_ms - 15 * 60 * 1000})
+
+        fake_live = [
+            {"id": "s-work", "agent": "pi", "state": "working", "rss_mb": 150.0, "managed": True},
+            {"id": "s-idle", "agent": "kimi", "state": "idle", "rss_mb": 400.0, "managed": True},
+        ]
+        with mock.patch.object(orca, "list_sessions", return_value=fake_live):
+            with mock.patch("subprocess.run"):
+                res = orca.reaper.reap_once(orca, dry_run=False)
+        self.assertTrue(res["ok"])
+        reaped_ids = [r["session"] for r in res["reaped"]]
+        self.assertIn("s-idle", reaped_ids)
+        self.assertNotIn("s-work", reaped_ids)
+        # s-work remains in meta, s-idle is archived and removed
+        self.assertIn("s-work", orca._read_meta())
+        self.assertNotIn("s-idle", orca._read_meta())
+
 
 if __name__ == "__main__":
     unittest.main()

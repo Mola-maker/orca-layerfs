@@ -583,6 +583,18 @@ class OrcaOrchestrator:
         launch_cmd = self._build_launch_cmd(
             agent, workspace, task, session_name, env_info=env_info, resume_cmd=resume_cmd, lean=lean
         )
+        # Reclaim unused/idle/done sessions before launching if Android 15 phantom budget is tight
+        if os.environ.get("ORCA_AUTO_REAP", "1") != "0":
+            try:
+                from .reaper import compute_phantom_budget
+                meta_cur = self._read_meta()
+                if meta_cur:
+                    pre_budget = compute_phantom_budget([{"id": k} for k in meta_cur])
+                    if pre_budget["safe_new_slots"] <= 0 or pre_budget["pressure"] in ("high", "critical"):
+                        self.reaper.reap_once(self, target_free_slots=1)
+            except Exception:
+                pass
+
         # The server must already exist under the session-long proot. new-session
         # on a dead socket would fork a server into this command, and proot
         # --kill-on-exit would then kill every session when this command exits.
@@ -1882,8 +1894,25 @@ class OrcaOrchestrator:
 
         restored: list[str] = []
         errors: list[dict[str, str]] = []
+        # Skip finished tasks and respect Android 15 phantom-process ceiling during tmux heal
+        from .reaper import compute_phantom_budget
+        board_done: set[tuple[str, str]] = set()
+        try:
+            for tm in (self.board.fast_summary(limit_teams=6).get("teams") or []):
+                for tk in tm.get("tasks") or []:
+                    if tk.get("status") in ("done", "failed"):
+                        board_done.add((str(tm.get("team_id") or ""), str(tk.get("task_id") or "")))
+        except Exception:
+            pass
+        budget = compute_phantom_budget([{"id": n} for n in running])
+        revive_cap = max(1 if not running else 0, int(budget.get("safe_new_slots") or 0))
+        all_meta = self._read_meta()
         for name in missing:
-            smeta = self._read_meta().get(name) or {}
+            if len(restored) >= revive_cap:
+                break
+            smeta = all_meta.get(name) or {}
+            if (str(smeta.get("team_id") or ""), str(smeta.get("task_id") or "")) in board_done:
+                continue
             agent = str(smeta.get("agent") or "")
             project = str(smeta.get("project") or "")
             branch = str(smeta.get("branch") or "")
@@ -1927,6 +1956,20 @@ class OrcaOrchestrator:
         sessions = self.list_sessions(include_dirty=include_dirty, log_telemetry=log_telemetry)
         try:
             self._record_running_sessions(sessions)
+        except Exception:
+            pass
+        # Passive throttled auto-reap: safely archive & reclaim unused/done/long-idle sessions
+        try:
+            meta_keys = self._read_meta()
+            has_candidate = bool(meta_keys) and (
+                len(meta_keys) > len([s for s in sessions if s.get("managed")])
+                or any(s.get("managed") and s.get("state") in ("done", "error", "idle") for s in sessions)
+            )
+            if has_candidate and self.reaper.should_auto_reap():
+                reap_res = self.reaper.reap_once(self)
+                if reap_res.get("reaped_count"):
+                    sessions = self.list_sessions(include_dirty=include_dirty, log_telemetry=False)
+                    self._record_running_sessions(sessions)
         except Exception:
             pass
         counts = {"total": len(sessions), "working": 0, "needs_you": 0, "idle": 0, "done": 0, "error": 0}

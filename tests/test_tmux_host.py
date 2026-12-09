@@ -42,6 +42,17 @@ class TestTmuxOwner(unittest.TestCase):
         self.assertIn(f"Name={BUS_NAME}", text)
         self.assertIn("Exec=/root/orca-layerfs/bin/orca-tmux-keeper\n", text)
 
+    def test_maintain_server_does_not_fork_when_already_up(self) -> None:
+        from orca_layerfs.tmux_host import maintain_server
+        with (
+            mock.patch("orca_layerfs.tmux_host.default_tmux_server_pid", return_value=1234),
+            mock.patch("orca_layerfs.tmux_host._socket_connects", return_value=True),
+            mock.patch("orca_layerfs.tmux_host.subprocess.run") as sp_run,
+        ):
+            out = maintain_server()
+        self.assertEqual(out["action"], "kept")
+        sp_run.assert_not_called()
+
 
 class TestResumeReusesSession(unittest.TestCase):
     def test_resume_reuses_latest_iso_and_continues(self) -> None:

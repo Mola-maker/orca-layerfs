@@ -231,7 +231,8 @@ def _apply_server_options() -> None:
 def maintain_server() -> dict[str, str]:
     """Start the default tmux server if needed and keep it from exiting when empty."""
     if default_tmux_server_pid() and _socket_connects(socket_path()):
-        _apply_server_options()
+        # Avoid forking 2 tmux subprocesses every keeper tick when the server is already up;
+        # tmux.conf + initial start already applied exit-empty/exit-unattached.
         return {"action": "kept"}
     sock = socket_path()
     if sock.exists() and not _socket_connects(sock):
@@ -533,6 +534,6 @@ def keeper_main() -> int:
             maintain_server()
         except Exception as exc:
             _note(f"maintain: {exc}")
-        if not lib.dbus_connection_read_write_dispatch(connection, 2000):
+        if not lib.dbus_connection_read_write_dispatch(connection, 10000):
             _note("dbus connection closed")
             return 0

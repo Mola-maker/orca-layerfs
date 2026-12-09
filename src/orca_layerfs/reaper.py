@@ -32,9 +32,10 @@ if TYPE_CHECKING:
 ANDROID_PHANTOM_LIMIT = 32
 DEFAULT_PHANTOM_BASE = 2
 DEFAULT_PHANTOM_RESERVE = 4
-DEFAULT_DONE_GRACE_MS = 60 * 1000         # 60s grace after done
-DEFAULT_IDLE_REAP_MS = 20 * 60 * 1000     # 20m idle timeout
+DEFAULT_DONE_GRACE_MS = 90 * 1000         # 90s grace after done/error
+DEFAULT_IDLE_REAP_MS = 10 * 60 * 1000     # 10m idle timeout
 DEFAULT_RSS_BUDGET_MB = 2048              # 2 GiB total managed agent RSS soft budget
+AUTO_REAP_INTERVAL_S = 25.0
 
 
 def compute_phantom_budget(
@@ -96,6 +97,38 @@ class AgentReaper:
         self.index_jsonl = self.history_dir / "index.jsonl"
         self.phantom_path = self.home / "phantom.json"
         self.lock_path = self.home / "reaper.lock"
+        self.auto_stamp_path = self.home / ".last_auto_reap"
+        self.idle_track_path = self.home / "session_idle.json"
+
+    def _read_idle_map(self) -> dict[str, int]:
+        try:
+            data = json.loads(self.idle_track_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): int(v) for k, v in data.items()}
+        except Exception:
+            pass
+        return {}
+
+    def _write_idle_map(self, idle_map: dict[str, int]) -> None:
+        try:
+            _atomic_write_bytes(self.idle_track_path, json.dumps(idle_map, indent=2).encode("utf-8"))
+        except OSError:
+            pass
+
+    def should_auto_reap(self, min_interval_s: float = AUTO_REAP_INTERVAL_S) -> bool:
+        if os.environ.get("ORCA_AUTO_REAP", "1") == "0":
+            return False
+        try:
+            if self.auto_stamp_path.exists():
+                if (time.time() - self.auto_stamp_path.stat().st_mtime) < min_interval_s:
+                    return False
+        except OSError:
+            pass
+        try:
+            self.auto_stamp_path.write_text(str(_now_ms()), encoding="utf-8")
+        except OSError:
+            pass
+        return True
 
     @contextlib.contextmanager
     def _lock(self):
@@ -238,13 +271,18 @@ class AgentReaper:
         self,
         orca: OrcaOrchestrator,
         dry_run: bool = False,
-        idle_ms: int = DEFAULT_IDLE_REAP_MS,
-        done_grace_ms: int = DEFAULT_DONE_GRACE_MS,
+        idle_ms: int | None = None,
+        done_grace_ms: int | None = None,
         rss_budget_mb: int = DEFAULT_RSS_BUDGET_MB,
         reap_all_idle: bool = False,
+        target_free_slots: int = 0,
     ) -> dict[str, Any]:
         """Run one safe GC sweep over managed sessions + stale metadata + phantom budget diagnostics."""
         t0 = time.perf_counter()
+        if idle_ms is None:
+            idle_ms = int(os.environ.get("ORCA_IDLE_REAP_MINS", "10")) * 60 * 1000
+        if done_grace_ms is None:
+            done_grace_ms = int(os.environ.get("ORCA_DONE_REAP_SECS", "90")) * 1000
         with self._lock():
             now = _now_ms()
             meta = orca._read_meta()
@@ -263,6 +301,7 @@ class AgentReaper:
             kept: list[str] = []
 
             # 1. Reap orphaned metadata entries whose tmux session already vanished (e.g. crash/restart)
+            from .tmux_host import forget_live
             for sid, smeta in list(meta.items()):
                 if sid not in live_by_id:
                     if dry_run:
@@ -273,6 +312,7 @@ class AgentReaper:
                     )
                     from .agentenv import cleanup_session_env
                     cleanup_session_env(orca.home, sid)
+                    forget_live(sid)
                     with orca._meta_lock:
                         cur_m = orca._read_meta()
                         cur_m.pop(sid, None)
@@ -280,7 +320,17 @@ class AgentReaper:
                     reaped.append({"session": sid, "reason": "orphaned_dead_tmux", "archive_id": arch["archive_id"], "commit": arch["commit_id"]})
 
             # 2. Evaluate live managed sessions (NEVER touch unmanaged shells or working/needs_you)
+            idle_map = self._read_idle_map()
+            idle_dirty = False
+            for k in list(idle_map):
+                if k not in live_by_id:
+                    idle_map.pop(k, None)
+                    idle_dirty = True
+
             total_rss_mb = sum(float(s.get("rss_mb", 0.0)) for s in managed_live)
+            pressure_reap = total_rss_mb > rss_budget_mb or budget["pressure"] == "critical" or (
+                target_free_slots > 0 and budget["safe_new_slots"] < target_free_slots
+            )
             candidates: list[tuple[str, dict[str, Any], str]] = []
             for s in managed_live:
                 sid = s["id"]
@@ -288,17 +338,32 @@ class AgentReaper:
                 smeta = meta.get(sid, {})
                 age_ms = max(0, now - int(smeta.get("created_at_ms") or now))
                 if st in ("working", "needs_you"):
+                    if sid in idle_map:
+                        idle_map.pop(sid, None)
+                        idle_dirty = True
                     kept.append(sid)
                     continue
-                if st in ("done", "error") and age_ms >= done_grace_ms:
+                if sid not in idle_map:
+                    idle_map[sid] = now
+                    idle_dirty = True
+                idle_dur_ms = max(0, now - idle_map[sid])
+
+                if st in ("done", "error") and (idle_dur_ms >= done_grace_ms or pressure_reap):
                     candidates.append((sid, s, f"reap_{st}"))
-                elif st == "idle" and (reap_all_idle or age_ms >= idle_ms or total_rss_mb > rss_budget_mb or budget["pressure"] == "critical"):
-                    candidates.append((sid, s, "reap_idle_pressure" if (total_rss_mb > rss_budget_mb or budget["pressure"] == "critical") else "reap_idle"))
+                elif st == "idle" and (reap_all_idle or idle_dur_ms >= idle_ms or pressure_reap):
+                    # When under pressure, ensure the session has lived at least 60s before auto-reaping
+                    if reap_all_idle or idle_dur_ms >= idle_ms or age_ms >= 60_000:
+                        candidates.append((sid, s, "reap_idle_pressure" if pressure_reap else "reap_idle"))
+                    else:
+                        kept.append(sid)
                 else:
                     kept.append(sid)
 
-            # Sort RSS-heavy candidates first when reclaiming memory
-            candidates.sort(key=lambda item: float(item[1].get("rss_mb", 0.0)), reverse=True)
+            if idle_dirty and not dry_run:
+                self._write_idle_map(idle_map)
+
+            # Sort done/error first, then highest RSS when reclaiming memory/slots
+            candidates.sort(key=lambda item: (0 if item[1].get("state") in ("done", "error") else 1, -float(item[1].get("rss_mb", 0.0))))
 
             for sid, s, reason in candidates:
                 smeta = meta.get(sid, {})
@@ -324,6 +389,8 @@ class AgentReaper:
                 subprocess.run(["tmux", "kill-session", "-t", sid], capture_output=True)
                 from .agentenv import cleanup_session_env
                 cleanup_session_env(orca.home, sid)
+                forget_live(sid)
+                idle_map.pop(sid, None)
                 with orca._meta_lock:
                     cur_m = orca._read_meta()
                     cur_m.pop(sid, None)
@@ -351,6 +418,9 @@ class AgentReaper:
                     "archive_id": arch["archive_id"],
                     "commit": commit_id,
                 })
+
+            if reaped and not dry_run:
+                self._write_idle_map(idle_map)
 
             return {
                 "ok": True,
