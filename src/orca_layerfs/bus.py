@@ -251,6 +251,7 @@ class ArrowMessageBus:
         recipient: str | None = None,
         team_id: str | None = None,
         limit: int = 30,
+        until_ts_ms: int | None = None,
     ) -> list[dict[str, Any]]:
         """Vectorized PyArrow read across Parquet archive + all sharded Arrow IPC streams."""
         import pyarrow as pa
@@ -271,7 +272,9 @@ class ArrowMessageBus:
         if not tables:
             return []
         merged = pa.concat_tables(tables)
-        # Pushdown team_id filter in Arrow C++ before converting to Python
+        # Pushdown filters in Arrow C++ before converting to Python
+        if until_ts_ms is not None:
+            merged = merged.filter(pc.less_equal(merged["ts_ms"], until_ts_ms))
         if team_id:
             merged = merged.filter(pc.equal(merged["team_id"], team_id))
         if recipient:

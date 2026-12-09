@@ -309,7 +309,15 @@ class ArrowLayerFS:
         self.lock_path = self.home / "store.lock"
         self._zdict_obj: zstd.ZstdCompressionDict | None = None
         self._thread_lock = threading.RLock()
+        self._cache: Any = None
         self._ensure_layout()
+
+    @property
+    def cache(self):
+        if self._cache is None:
+            from .cache import LayerFSCache
+            self._cache = LayerFSCache(self.home)
+        return self._cache
 
     def _ensure_layout(self) -> None:
         for d in (self.home, self.blobs_dir, self.index_dir, self.manifests_dir, self.commits_dir, self.workspaces_dir):
@@ -374,7 +382,14 @@ class ArrowLayerFS:
                 {"path": [], "sha256": [], "size": [], "mtime_ns": [], "mode": [], "inode": []},
                 schema=MANIFEST_SCHEMA,
             )
-        return feather.read_table(str(p), memory_map=True)
+        st = p.stat()
+        gen = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        cached = self.cache.get_manifest(commit_id, gen)
+        if cached is not None:
+            return cached
+        tbl = feather.read_table(str(p), memory_map=True)
+        self.cache.put_manifest(commit_id, tbl, gen, st.st_size)
+        return tbl
 
     def _manifest_to_map(self, tbl: pa.Table) -> dict[str, tuple[bytes, int, int, int, int]]:
         paths = tbl["path"].to_pylist()
@@ -446,6 +461,9 @@ class ArrowLayerFS:
         """Decode plain ZSTD, trained-dict ZSTD (`ORCADIC1`), or delta ZSTD (`ORCADLT1`)."""
         if depth > 4:
             raise RuntimeError("delta chain too deep")
+        cached = self.cache.get_blob(sha)
+        if cached is not None:
+            return cached
         loc = blob_index.get(sha)
         if loc is None:
             raise RuntimeError(f"missing blob {sha.hex()[:12]}")
@@ -460,15 +478,21 @@ class ArrowLayerFS:
             base_sha = payload[8:40]
             base_raw = self._decode_blob_raw(base_sha, blob_index, dctx, dict_dctx, pack_handles, depth + 1)
             ops = dctx.decompress(payload[40:])
-            return _delta_decode(base_raw, ops)
+            raw = _delta_decode(base_raw, ops)
+            self.cache.put_blob(sha, raw)
+            return raw
         if payload.startswith(DICT_MAGIC):
             if dict_dctx is None:
                 zd = self._load_zdict()
                 if zd is None:
                     raise RuntimeError("missing ZSTD dictionary blobs/code.zdict")
                 dict_dctx = zstd.ZstdDecompressor(dict_data=zd)
-            return dict_dctx.decompress(payload[8:])
-        return dctx.decompress(payload)
+            raw = dict_dctx.decompress(payload[8:])
+            self.cache.put_blob(sha, raw)
+            return raw
+        raw = dctx.decompress(payload)
+        self.cache.put_blob(sha, raw)
+        return raw
 
     def _append_blobs(
         self,
@@ -704,14 +728,37 @@ class ArrowLayerFS:
                 "source_dir": str(src),
             }
 
+    def resolve_commit_id(self, project: str, ref: str) -> str:
+        """Resolve an exact commit ID or unique prefix (>=4 chars) within a project."""
+        ref = ref.strip()
+        if not ref:
+            raise ValueError("empty commit reference")
+        exact = self.manifests_dir / f"{ref}.arrow"
+        if exact.exists():
+            return ref
+        if len(ref) < 4:
+            raise KeyError(f"commit not found: {ref}")
+        matches = [
+            c["commit_id"]
+            for c in self.history(project=project, limit=2000)
+            if c["commit_id"].startswith(ref)
+        ]
+        uniq = list(dict.fromkeys(matches))
+        if len(uniq) == 1:
+            return uniq[0]
+        if len(uniq) > 1:
+            raise ValueError(f"ambiguous commit prefix {ref!r}: {uniq[:5]}")
+        raise KeyError(f"commit not found in project {project!r}: {ref}")
+
     def fork_branch(
         self,
         project: str,
         new_branch: str,
         from_branch: str = "main",
         materialize: bool = True,
+        from_commit: str | None = None,
     ) -> dict[str, Any]:
-        """O(1) instant branch fork (0 blob bytes copied in store) + optional workspace materialize."""
+        """O(1) instant branch fork from a branch head OR any exact historical commit."""
         t0 = time.perf_counter()
         project = _valid_project(project)
         new_branch = _valid_branch(new_branch)
@@ -722,13 +769,19 @@ class ArrowLayerFS:
             proj = refs["projects"].get(project)
             if not proj:
                 raise KeyError(f"project not found: {project}")
-            src_b = proj["branches"].get(from_branch)
-            if not src_b:
-                raise KeyError(f"source branch not found: {project}/{from_branch}")
             if new_branch in proj["branches"]:
                 raise ValueError(f"branch already exists: {project}/{new_branch}")
 
-            head = src_b["head"]
+            if from_commit:
+                head = self.resolve_commit_id(project, from_commit)
+                src_label = f"commit:{head}"
+            else:
+                src_b = proj["branches"].get(from_branch)
+                if not src_b:
+                    raise KeyError(f"source branch not found: {project}/{from_branch}")
+                head = src_b["head"]
+                src_label = from_branch
+
             ws = self._workspace_dir(project, new_branch)
             proj["branches"][new_branch] = {
                 "head": head,
@@ -748,7 +801,7 @@ class ArrowLayerFS:
             "ok": True,
             "project": project,
             "branch": new_branch,
-            "from": from_branch,
+            "from": src_label,
             "head": head,
             "workspace": str(ws),
             "fork_ms": fork_ms,
@@ -838,7 +891,8 @@ class ArrowLayerFS:
                 except Exception:
                     pass
 
-        # Re-stamp mtime/inode manifest cache for ultra-fast subsequent checkpoints
+        # Flush cache metrics ledger outside store lock
+        self.cache.flush_ledger()
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "ok": True,

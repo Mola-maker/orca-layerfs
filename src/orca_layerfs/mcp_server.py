@@ -202,6 +202,49 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "orca_history_view",
+        "description": "Inspect unified commits, live & archived sessions, LRU cache history, Arrow Bus, and Android phantom-process budget.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "branch": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "orca_work_from",
+        "description": "Fork a fresh isolated worktree from ANY historical commit, branch, or archived session and launch an agent with full bus context.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project", "point"],
+            "properties": {
+                "project": {"type": "string"},
+                "point": {"type": "string"},
+                "agent": {"type": "string"},
+                "task": {"type": "string"},
+                "dry_run": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "orca_reap",
+        "description": "Run Android-15-safe Agent Lifecycle GC sweep (auto-checkpoint dirty branches, archive transcripts, reclaim idle/done sessions).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dry_run": {"type": "boolean"},
+                "reap_all_idle": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "layerfs_cache_stats",
+        "description": "Return LayerFS bounded LRU cache hit rate, resident memory, evictions, and recent cache events.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
 
 
@@ -359,6 +402,20 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return orca.sql(args["sql"], limit=int(args.get("limit", 100)))
     if name == "fast_trigram_search":
         return orca.fast_search(args["query"], kind=args.get("kind", ""), limit=int(args.get("limit", 20)))
+    if name == "orca_history_view":
+        return orca.history_view(project=args.get("project", env_proj), branch=args.get("branch", ""), limit=int(args.get("limit", 25)))
+    if name == "orca_work_from":
+        return orca.work_from(
+            project=args["project"],
+            point=args["point"],
+            agent=args.get("agent", ""),
+            task=args.get("task", ""),
+            dry_run=bool(args.get("dry_run", False)),
+        )
+    if name == "orca_reap":
+        return orca.reap(dry_run=bool(args.get("dry_run", False)), reap_all_idle=bool(args.get("reap_all_idle", False)))
+    if name == "layerfs_cache_stats":
+        return orca.store.cache.stats()
 
     raise KeyError(f"unknown tool: {name}")
 

@@ -151,10 +151,11 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("project")
     p_init.add_argument("source_dir")
 
-    p_fork = sub.add_parser("fork", help="Instant O(1) fork of a LayerFS branch")
+    p_fork = sub.add_parser("fork", help="Instant O(1) fork of a LayerFS branch or historical commit")
     p_fork.add_argument("project")
     p_fork.add_argument("branch")
     p_fork.add_argument("--from", dest="from_branch", default="main")
+    p_fork.add_argument("--from-commit", default="")
     p_fork.add_argument("--no-materialize", action="store_true")
 
     p_cp = sub.add_parser("checkpoint", help="Checkpoint a LayerFS branch workspace")
@@ -216,6 +217,27 @@ def main(argv: list[str] | None = None) -> int:
     p_src.add_argument("query")
     p_src.add_argument("--kind", default="", choices=["", "code", "bus"])
     p_src.add_argument("--limit", type=int, default=20)
+
+    p_cache = sub.add_parser("cache", help="Inspect, compact, or clear LayerFS LRU memory cache & history")
+    p_cache.add_argument("action", nargs="?", default="stats", choices=["stats", "events", "compact", "clear"])
+    p_cache.add_argument("--limit", type=int, default=25)
+
+    p_reap = sub.add_parser("reap", help="Run Android-15-safe Agent Lifecycle GC sweep & phantom budget check")
+    p_reap.add_argument("--dry-run", action="store_true")
+    p_reap.add_argument("--all-idle", action="store_true")
+
+    p_hv = sub.add_parser("history-view", help="Unified Coder Ledger: commits, live+archived sessions, cache history & bus")
+    p_hv.add_argument("--project", default="")
+    p_hv.add_argument("--branch", default="")
+    p_hv.add_argument("--limit", type=int, default=25)
+
+    p_wf = sub.add_parser("work-from", help="Fork a fresh worktree & launch agent from ANY commit, branch, or archived session")
+    p_wf.add_argument("project")
+    p_wf.add_argument("point", help="Commit ID/prefix, branch name, or archived session/archive ID")
+    p_wf.add_argument("--agent", default="")
+    p_wf.add_argument("--branch", default="")
+    p_wf.add_argument("--task", default="")
+    p_wf.add_argument("--dry-run", action="store_true")
 
     args = parser.parse_args(argv)
     orca = OrcaOrchestrator()
@@ -302,7 +324,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "init":
             _out(orca.store.init_project(args.project, args.source_dir))
         elif args.cmd == "fork":
-            _out(orca.store.fork_branch(args.project, args.branch, from_branch=args.from_branch, materialize=not args.no_materialize))
+            _out(orca.store.fork_branch(
+                args.project,
+                args.branch,
+                from_branch=args.from_branch,
+                materialize=not args.no_materialize,
+                from_commit=args.from_commit or None,
+            ))
         elif args.cmd == "checkpoint":
             _out(orca.store.checkpoint(args.project, args.branch, message=args.message, author=args.author))
         elif args.cmd == "diff":
@@ -331,6 +359,28 @@ def main(argv: list[str] | None = None) -> int:
             _out(orca.build_search_index(project=args.project))
         elif args.cmd == "search":
             _out(orca.fast_search(args.query, kind=args.kind, limit=args.limit))
+        elif args.cmd == "cache":
+            if args.action == "clear":
+                _out(orca.store.cache.clear())
+            elif args.action == "compact":
+                _out(orca.store.cache.compact_ledger())
+            elif args.action == "events":
+                _out(orca.store.cache.recent_events(limit=args.limit))
+            else:
+                _out(orca.store.cache.stats())
+        elif args.cmd == "reap":
+            _out(orca.reap(dry_run=args.dry_run, reap_all_idle=args.all_idle))
+        elif args.cmd == "history-view":
+            _out(orca.history_view(project=args.project, branch=args.branch, limit=args.limit))
+        elif args.cmd == "work-from":
+            _out(orca.work_from(
+                project=args.project,
+                point=args.point,
+                agent=args.agent,
+                new_branch=args.branch,
+                task=args.task,
+                dry_run=args.dry_run,
+            ))
         return 0
     except Exception as exc:
         _out({"ok": False, "error": str(exc)})

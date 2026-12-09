@@ -55,6 +55,10 @@ widget "orca hub" {
   let graph = h.graph ?? {}
   let graphLanes = graph.lanes ?? []
   let activeLane = find(graphLanes, l => l.branch == selBranch) ?? (len(graphLanes) > 1 ? graphLanes[1] : first(graphLanes))
+  let cacheSnap = h.cache ?? {}
+  let cacheEvents = cacheSnap.recent_events ?? []
+  let sessionHist = h.session_history ?? []
+  let phantom = h.phantom ?? {}
   let slashCmds = h.commands ?? ["/plan", "/boost", "/grill-me", "/review", "/test", "/handoff", "/revert", "/publish"]
   let localSkills = h.skills ?? []
   let workingCnt = counts.working ?? 0
@@ -1758,16 +1762,16 @@ widget "orca hub" {
                     }
                   }
 
-                  // Real Arrow Commit Timeline with per-commit REVERT
+                  // Real Arrow Commit Timeline with per-commit WORK FROM HERE & REVERT
                   Column {
                     gap: 5
-                    Text { text: "COMMIT TIMELINE (TAP REVERT TO ROLL BACK):"; font: pixelBold; fontSize: 8; color: muted }
+                    Text { text: "COMMIT TIMELINE (WORK FROM ANY POINT OR REVERT):"; font: pixelBold; fontSize: 8; color: muted }
                     for cm in reverse(activeLane.commits ?? []) key cm.id {
                       Row {
-                        gap: 6
+                        gap: 5
                         align: center
                         Box {
-                          width: 52
+                          width: 48
                           padding: [3, 3]
                           background: alpha(cm.id == activeLane.head ? green : blue, 0.18)
                           radius: 0
@@ -1779,9 +1783,23 @@ widget "orca hub" {
                           Text { text: cm.msg ?? "checkpoint"; font: mono; fontSize: 9; color: foreground; maxLines: 1 }
                           Text { text: "${cm.time ?? ""}  +${cm.added ?? 0} ~${cm.modified ?? 0} -${cm.deleted ?? 0}"; font: pixel; fontSize: 7; color: muted; maxLines: 1 }
                         }
+                        Box {
+                          width: 44
+                          padding: [4, 3]
+                          background: alpha(cyan, 0.22)
+                          border: 1
+                          borderColor: alpha(cyan, 0.65)
+                          radius: 0
+                          onTap: {
+                            run("orca-hub work-from ${sh(activeLane.project)} ${sh(cm.id)} --agent ${sh(activeLane.agent == "orca" ? "pi" : activeLane.agent)}")
+                            lastNotice = "Forked new session from @${take(cm.id, 7)}"
+                            refresh()
+                          }
+                          Text { text: "WORK"; font: pixelBold; fontSize: 7; color: bright_cyan; align: center }
+                        }
                         if cm.id != activeLane.head {
                           Box {
-                            width: 54
+                            width: 48
                             padding: [4, 3]
                             background: alpha(yellow, 0.2)
                             border: 1
@@ -1792,7 +1810,7 @@ widget "orca hub" {
                           }
                         } else {
                           Box {
-                            width: 44
+                            width: 40
                             padding: [3, 3]
                             background: alpha(green, 0.16)
                             radius: 0
@@ -1832,7 +1850,134 @@ widget "orca hub" {
                     Column { gap: 2; Text { text: "${lfs.dedup_pct ?? 0}%"; font: pixelBold; fontSize: 16; color: green; align: center }; Text { text: "SAVED"; font: pixel; fontSize: 7; color: muted; align: center } }
                   }
                 }
-                Text { text: "Logical: ${fmtBytes(lfs.logical_bytes ?? 0)}  |  ZSTD Pack: ${fmtBytes(lfs.stored_bytes ?? 0)}  |  PyArrow ${lfs.arrow_version ?? "26"}"; font: mono; fontSize: 10; color: muted }
+                Text { text: "Logical: ${fmtBytes(lfs.logical_bytes ?? 0)}  |  ZSTD Pack: ${fmtBytes(lfs.stored_bytes ?? 0)}  |  PyArrow ${lfs.arrow_version ?? "26"} + DataFusion 55"; font: mono; fontSize: 10; color: muted }
+              }
+            }
+
+            // 4. Memory Cache History & Android-15 Agent GC Reaper Card
+            Box {
+              fill: width
+              padding: 12
+              background: alpha(surface, 0.94)
+              border: 1
+              borderColor: alpha(cyan, 0.55)
+              radius: 0
+              Column {
+                gap: 8
+                Row {
+                  gap: 6
+                  align: center
+                  Text { text: "LRU CACHE & AGENT GC"; font: pixelBold; fontSize: 9; color: bright_cyan; weight: 1; maxLines: 1 }
+                  Box {
+                    width: 66
+                    padding: [4, 3]
+                    background: alpha(green, 0.18)
+                    border: 1
+                    borderColor: alpha(green, 0.55)
+                    radius: 0
+                    onTap: { run("orca-hub reap"); lastNotice = "Agent GC sweep complete"; refresh() }
+                    Text { text: "GC REAP"; font: pixelBold; fontSize: 7; color: green; align: center }
+                  }
+                  Box {
+                    width: 68
+                    padding: [4, 3]
+                    background: alpha(yellow, 0.16)
+                    border: 1
+                    borderColor: alpha(yellow, 0.55)
+                    radius: 0
+                    onTap: { run("orca-hub cache clear"); lastNotice = "Cleared LayerFS LRU cache"; refresh() }
+                    Text { text: "CLR CACHE"; font: pixelBold; fontSize: 7; color: yellow; align: center }
+                  }
+                }
+                Row {
+                  gap: 6
+                  Box {
+                    weight: 1; padding: 7; background: alpha(background, 0.72); border: 1; borderColor: border; radius: 0
+                    Column { gap: 2; Text { text: "${round(cacheSnap.hit_rate_pct ?? 0)}%"; font: pixelBold; fontSize: 14; color: green; align: center }; Text { text: "HIT RATE"; font: pixel; fontSize: 7; color: muted; align: center } }
+                  }
+                  Box {
+                    weight: 1; padding: 7; background: alpha(background, 0.72); border: 1; borderColor: border; radius: 0
+                    Column { gap: 2; Text { text: fmtBytes(cacheSnap.total_resident_bytes ?? 0); font: pixelBold; fontSize: 11; color: bright_cyan; align: center; maxLines: 1 }; Text { text: "LRU RAM"; font: pixel; fontSize: 7; color: muted; align: center } }
+                  }
+                  Box {
+                    weight: 1; padding: 7; background: alpha(background, 0.72); border: 1; borderColor: (phantom.pressure ?? "ok") == "critical" ? red : border; radius: 0
+                    Column { gap: 2; Text { text: "${phantom.visible_procs ?? 0}/32"; font: pixelBold; fontSize: 13; color: (phantom.pressure ?? "ok") == "critical" ? red : bright_blue; align: center }; Text { text: "PROCS (${phantom.safe_new_slots ?? 0} FREE)"; font: pixel; fontSize: 6; color: muted; align: center; maxLines: 1 } }
+                  }
+                }
+                if len(cacheEvents) > 0 {
+                  Column {
+                    gap: 3
+                    Text { text: "CACHE HISTORY (RECENT EVENTS):"; font: pixelBold; fontSize: 7; color: muted }
+                    for ev in cacheEvents.take(5) {
+                      Row {
+                        gap: 6
+                        align: center
+                        Box {
+                          width: 40
+                          padding: [2, 2]
+                          background: alpha(ev.op == "hit" ? green : ev.op == "evict" ? yellow : blue, 0.2)
+                          radius: 0
+                          Text { text: upper(ev.op ?? "OP"); font: pixelBold; fontSize: 6; color: ev.op == "hit" ? green : ev.op == "evict" ? yellow : bright_blue; align: center }
+                        }
+                        Text { text: "${ev.kind ?? ""}:${ev.key ?? ""} (${fmtBytes(ev.bytes ?? 0)})"; font: mono; fontSize: 8; color: foreground; weight: 1; maxLines: 1 }
+                        Text { text: ev.time ?? ""; font: pixel; fontSize: 7; color: muted }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            // 5. Archived Data Sessions Ledger (Self-Service Resume from ANY Session)
+            if len(sessionHist) > 0 {
+              Box {
+                fill: width
+                padding: 12
+                background: alpha(surface, 0.94)
+                border: 1
+                borderColor: alpha(purple, 0.55)
+                radius: 0
+                Column {
+                  gap: 7
+                  Row {
+                    align: center
+                    Text { text: "SESSION ARCHIVES // RESUME ANY POINT"; font: pixelBold; fontSize: 9; color: bright_magenta; weight: 1; maxLines: 1 }
+                    Text { text: "${len(sessionHist)} SAVED"; font: pixel; fontSize: 7; color: muted }
+                  }
+                  for shRec in sessionHist.take(6) key shRec.archive_id {
+                    Box {
+                      fill: width
+                      padding: [7, 6]
+                      background: alpha(background, 0.72)
+                      border: 1
+                      borderColor: border
+                      radius: 0
+                      Row {
+                        gap: 6
+                        align: center
+                        AgentMascot { agentKey: shRec.agent ?? "pi"; status: "idle"; boxSize: 24; phase: hash(shRec.archive_id) * 6 }
+                        Column {
+                          weight: 1
+                          gap: 1
+                          Text { text: "${shRec.branch ?? shRec.session_id} @${take(shRec.commit_id ?? "", 7)}"; font: pixelBold; fontSize: 8; color: foreground; maxLines: 1 }
+                          Text { text: "${shRec.time ?? ""} · ${shRec.reason ?? "saved"} · ${shRec.last_line ?? ""}"; font: mono; fontSize: 8; color: muted; maxLines: 1 }
+                        }
+                        Box {
+                          width: 48
+                          padding: [5, 3]
+                          background: accent
+                          radius: 0
+                          onTap: {
+                            run("orca-hub work-from ${sh(shRec.project ?? activeProject)} ${sh(shRec.archive_id)} --agent ${sh(shRec.agent ?? "pi")}")
+                            lastNotice = "Resumed new branch from ${shRec.archive_id}"
+                            refresh()
+                          }
+                          Text { text: "WORK"; font: pixelBold; fontSize: 7; color: background; align: center }
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
 

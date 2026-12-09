@@ -161,9 +161,12 @@ class OrcaOrchestrator:
         self._bus: ArrowMessageBus | None = None
         self._board: ArrowTaskBoard | None = None
         self._memory: SharedMemory | None = None
+        self._reaper: Any = None
         self.sessions_meta_path = self.home / "sessions.json"
         self.teams_meta_path = self.home / "teams.json"
         self.summary_cache_path = self.home / "summary_cache.json"
+        self.cache_metrics_path = self.home / "cache/metrics.json"
+        self.cache_events_path = self.home / "cache/events.jsonl"
         self.bus_recent_path = self.home / "bus/recent.json"
         self.bus_recent_jsonl_path = self.home / "bus/recent.jsonl"
         self.board_state_path = self.home / "board/state.json"
@@ -205,6 +208,13 @@ class OrcaOrchestrator:
             from .telemetry import ArrowTelemetry
             self._telemetry = ArrowTelemetry(self.home)
         return self._telemetry
+
+    @property
+    def reaper(self):
+        if self._reaper is None:
+            from .reaper import AgentReaper
+            self._reaper = AgentReaper(self.home)
+        return self._reaper
 
     def _fast_layerfs_summary(self) -> dict[str, Any]:
         if self.summary_cache_path.exists():
@@ -571,18 +581,23 @@ class OrcaOrchestrator:
         if not ready:
             return [], []
 
-        # Android 15 proot phantom-process safeguard: cap simultaneous live agents (default 5, override via ORCA_MAX_CONCURRENT)
+        # Dynamic Android 15 /proc phantom-process safeguard (StepFun-5 R2)
+        from .reaper import compute_phantom_budget
+        budget = compute_phantom_budget(self.list_sessions(include_dirty=False))
         max_conc = int(os.environ.get("ORCA_MAX_CONCURRENT", "5"))
-        if max_conc > 0:
-            active_now = sum(1 for t in roster if t.get("status") == "running")
-            slots = max(0, max_conc - active_now)
-            ready = ready[:slots]
-            if not ready:
-                return [], []
+        active_now = sum(1 for t in roster if t.get("status") == "running")
+        slots = max(0, max_conc - active_now)
+        if budget["safe_new_slots"] > 0:
+            slots = min(slots, budget["safe_new_slots"])
+        elif active_now == 0:
+            slots = min(slots, 2)  # Always allow at least 2 lean workers when idle
+        ready = ready[:slots]
+        if not ready:
+            return [], []
 
         by_id = {t["task_id"]: t for t in roster}
 
-        use_lean = len(ready) >= 5
+        use_lean = len(ready) >= 3 or budget["free_procs"] <= 10
         def _launch_one(entry: dict[str, Any]) -> dict[str, Any]:
             # If this is Wave 2+ and an upstream task produced a branch/commit, fork from it!
             parent_branch = from_branch
@@ -1267,6 +1282,20 @@ class OrcaOrchestrator:
                 )
             except Exception:
                 cp = None
+        commit_id = cp.get("commit", "") if isinstance(cp, dict) else ""
+        arch = None
+        if smeta:
+            try:
+                arch = self.reaper.archive_session(
+                    self,
+                    session_id=session,
+                    smeta=smeta,
+                    state="stopped",
+                    reason="manual_stop",
+                    commit_id=commit_id,
+                )
+            except Exception:
+                arch = None
         subprocess.run(["tmux", "kill-session", "-t", session], capture_output=True)
         from .agentenv import cleanup_session_env
         cleanup_session_env(self.home, session)
@@ -1275,7 +1304,7 @@ class OrcaOrchestrator:
             if session in meta:
                 del meta[session]
                 self._write_meta(meta)
-        return {"ok": True, "session": session, "checkpoint": cp}
+        return {"ok": True, "session": session, "checkpoint": cp, "archive": arch}
 
     def checkpoint_session(self, session: str, message: str = "") -> dict[str, Any]:
         meta = self._read_meta()
@@ -1358,6 +1387,39 @@ class OrcaOrchestrator:
             except Exception:
                 pass
         from .dispatcher import ORCA_SLASH_COMMANDS, discover_skills
+        from .reaper import compute_phantom_budget
+
+        # Zero-pyarrow sub-ms cache snapshot + recent cache events + archived sessions + /proc phantom budget
+        cache_snap: dict[str, Any] = {
+            "hit_rate_pct": 0.0,
+            "hits": 0,
+            "misses": 0,
+            "manifest_entries": 0,
+            "blob_entries": 0,
+            "total_resident_bytes": 0,
+            "evictions": 0,
+        }
+        if self.cache_metrics_path.exists():
+            try:
+                cache_snap = json.loads(self.cache_metrics_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        cache_events: list[dict[str, Any]] = []
+        if self.cache_events_path.exists():
+            try:
+                lines = self.cache_events_path.read_bytes().splitlines()[-12:]
+                for ln in reversed(lines):
+                    if ln.strip():
+                        ev = json.loads(ln)
+                        ev["time"] = time.strftime("%H:%M:%S", time.localtime(ev.get("ts_ms", 0) / 1000.0))
+                        cache_events.append(ev)
+                        if len(cache_events) >= 8:
+                            break
+            except Exception:
+                cache_events = []
+        cache_snap["recent_events"] = cache_events
+        session_history = self.reaper.list_history(limit=12)
+        phantom = compute_phantom_budget(sessions)
 
         graph = self.build_worktree_graph(sessions)
         local_skills = discover_skills(limit=12)
@@ -1365,8 +1427,11 @@ class OrcaOrchestrator:
             "ts_ms": _now_ms(),
             "counts": counts,
             "sessions": sessions,
+            "session_history": session_history,
             "agents": agents,
             "layerfs": lfs,
+            "cache": cache_snap,
+            "phantom": phantom,
             "bus": {"count": len(bus_recent), "recent": bus_recent},
             "board": board_snap,
             "graph": graph,
@@ -1413,3 +1478,185 @@ class OrcaOrchestrator:
         if not idx.postings_path.exists():
             self.build_search_index()
         return idx.search(query=query, kind=kind, limit=limit)
+
+    def reap(self, dry_run: bool = False, reap_all_idle: bool = False) -> dict[str, Any]:
+        """Run Android-15-safe Agent Lifecycle GC sweep (auto-checkpoint + archive + cleanup)."""
+        return self.reaper.reap_once(self, dry_run=dry_run, reap_all_idle=reap_all_idle)
+
+    def history_view(self, project: str = "", branch: str = "", limit: int = 25) -> dict[str, Any]:
+        """Unified Coder Ledger: commits + live/archived sessions + cache history + bus + phantom budget."""
+        from .reaper import compute_phantom_budget
+
+        t0 = time.perf_counter()
+        live_sessions = self.list_sessions(include_dirty=False)
+        if project:
+            live_sessions = [s for s in live_sessions if s.get("project") == project]
+        archived = self.reaper.list_history(limit=limit, project=project)
+        commits = self.store.history(project=project or None, branch=branch or None, limit=limit)
+        cache_stats = self.store.cache.stats()
+        cache_events = self.store.cache.recent_events(limit=min(20, limit))
+        bus_msgs = self.bus.read_all(limit=limit)
+        if project:
+            bus_msgs = [m for m in bus_msgs if not m.get("project") or m.get("project") == project]
+        phantom = compute_phantom_budget(live_sessions)
+        return {
+            "ok": True,
+            "project": project or "all",
+            "branch": branch or "all",
+            "commits": commits,
+            "sessions_live": live_sessions,
+            "sessions_archived": archived,
+            "cache": cache_stats,
+            "cache_events": cache_events,
+            "bus": bus_msgs,
+            "phantom": phantom,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    def work_from(
+        self,
+        project: str,
+        point: str,
+        agent: str = "",
+        new_branch: str = "",
+        task: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Coder self-service resume: fork a fresh branch from ANY commit, branch, or archived session.
+
+        Never mutates the original branch; writes `.orca-resume-context.md` containing the commit
+        ancestry, archived transcript tail (if any), and Arrow Bus messages up to the commit cutoff.
+        """
+        t0 = time.perf_counter()
+        refs = self.store._read_refs()
+        proj = refs.get("projects", {}).get(project)
+        if not proj:
+            raise KeyError(f"project not found: {project}")
+
+        resolved_commit = ""
+        resolved_source = point
+        arch_rec: dict[str, Any] | None = None
+        cutoff_ts_ms: int | None = None
+        inferred_agent = agent.strip().lower()
+
+        # 1. Check archived session / archive_id first
+        arch_rec = self.reaper.get_archive(point)
+        if arch_rec and (not arch_rec.get("project") or arch_rec.get("project") == project):
+            resolved_commit = arch_rec.get("commit_id") or ""
+            resolved_source = f"session:{arch_rec['session_id']}@{arch_rec['archive_id']}"
+            cutoff_ts_ms = int(arch_rec.get("archived_at_ms") or 0) or None
+            if not inferred_agent:
+                inferred_agent = arch_rec.get("agent") or ""
+            if not resolved_commit and arch_rec.get("branch") in proj["branches"]:
+                resolved_commit = proj["branches"][arch_rec["branch"]]["head"]
+
+        # 2. Check existing branch name
+        if not resolved_commit and point in proj["branches"]:
+            resolved_commit = proj["branches"][point]["head"]
+            resolved_source = f"branch:{point}"
+            if not inferred_agent:
+                inferred_agent = self._infer_agent_from_branch(point)
+
+        # 3. Check exact commit ID or unique prefix
+        if not resolved_commit:
+            clean_ref = point.split("@")[-1] if "@" in point else point
+            resolved_commit = self.store.resolve_commit_id(project, clean_ref)
+            resolved_source = f"commit:{resolved_commit}"
+
+        # Lookup commit metadata for bus cutoff timestamp
+        c_rows = [c for c in self.store.history(project=project, limit=500) if c["commit_id"] == resolved_commit]
+        commit_meta = c_rows[0] if c_rows else {}
+        if cutoff_ts_ms is None and commit_meta.get("created_at_ms"):
+            cutoff_ts_ms = int(commit_meta["created_at_ms"]) + 5000
+
+        if not inferred_agent or inferred_agent in ("orca", "shell"):
+            inferred_agent = "pi"
+
+        short_id = uuid.uuid4().hex[:4]
+        branch_name = new_branch.strip() or f"work-{inferred_agent}-{resolved_commit[:6]}-{short_id}"
+
+        # Gather Arrow Bus messages up to the chosen historical cutoff
+        bus_prefix = self.bus.read_all(limit=15, until_ts_ms=cutoff_ts_ms)
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "project": project,
+                "source": resolved_source,
+                "commit": resolved_commit,
+                "new_branch": branch_name,
+                "agent": inferred_agent,
+                "archive_found": arch_rec is not None,
+                "bus_context_count": len(bus_prefix),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        # Non-destructive O(1) fork directly from the chosen historical commit
+        fk = self.store.fork_branch(project, branch_name, materialize=True, from_commit=resolved_commit)
+        ws = Path(fk["workspace"])
+
+        # Render self-service `.orca-resume-context.md` with commit + transcript + bus history
+        ctx_lines = [
+            f"# Orca Resume Context — {project}/{branch_name}",
+            f"- Resumed from: `{resolved_source}`",
+            f"- Base immutable commit: `{resolved_commit}` ({commit_meta.get('message', '')})",
+            f"- Target agent: `@{inferred_agent}`",
+            "",
+        ]
+        if arch_rec:
+            ctx_lines.append("## Archived Session Summary")
+            ctx_lines.append(f"- Previous session: `{arch_rec['session_id']}` ({arch_rec['agent']}, state={arch_rec['final_state']}, reason={arch_rec['reason']})")
+            ctx_lines.append(f"- Original task: {arch_rec.get('task', '')}")
+            tpath = Path(arch_rec.get("archive_path", "")) / "transcript.txt"
+            if tpath.is_file():
+                tail = "\n".join(tpath.read_text(encoding="utf-8", errors="ignore").splitlines()[-40:])
+                if tail.strip():
+                    ctx_lines.append("\n### Archived Transcript Tail\n```text\n" + tail + "\n```\n")
+        if bus_prefix:
+            ctx_lines.append("## Arrow Bus History up to Cutoff")
+            for m in reversed(bus_prefix[:10]):
+                ctx_lines.append(f"- [{m.get('time', '')}] @{m.get('sender', '?')} -> @{m.get('recipient', 'all')} ({m.get('kind', '')}): {m.get('body', '')[:160]}")
+            ctx_lines.append("")
+        if task.strip():
+            ctx_lines.append(f"## Next Objective\n{task.strip()}\n")
+
+        resume_md = "\n".join(ctx_lines)
+        (ws / ".orca-resume-context.md").write_text(resume_md, encoding="utf-8")
+
+        prompt = (
+            f"Continuing work on {project}/{branch_name} forked from {resolved_source} (@{resolved_commit[:7]}). "
+            f"Full history, bus context & transcript tail are in .orca-resume-context.md. "
+            + (f"Task: {task.strip()}" if task.strip() else "Inspect .orca-resume-context.md and continue cleanly.")
+        )
+
+        launched = self.spawn(
+            agent=inferred_agent,
+            project=project,
+            branch=branch_name,
+            task=prompt,
+            auto_fork=False,
+            brief_md=resume_md,
+            lean=True,
+        )
+        self.bus.post(
+            sender="coordinator",
+            sender_agent="orca",
+            recipient=inferred_agent,
+            kind="handoff",
+            body=f"Started {branch_name} (@{inferred_agent}) from {resolved_source} (@{resolved_commit[:7]})",
+            project=project,
+            branch=branch_name,
+            commit_id=resolved_commit,
+        )
+        return {
+            "ok": True,
+            "project": project,
+            "source": resolved_source,
+            "commit": resolved_commit,
+            "branch": branch_name,
+            "workspace": str(ws),
+            "agent": inferred_agent,
+            "session": launched["session"],
+            "bus_context_count": len(bus_prefix),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
