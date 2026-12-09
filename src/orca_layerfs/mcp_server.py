@@ -264,6 +264,42 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "layerfs_health",
+        "description": "Audit LayerFS-Arrow refs, manifests, packfile bounds, delta chains, zdict, and commit WAL.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "layerfs_gc",
+        "description": "Plan or run crash-safe physical packfile garbage collection preserving all reachable delta chains.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dry_run": {"type": "boolean"},
+                "keep_history": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "layerfs_conflict_radar",
+        "description": "Scan all branches of a project to predict clean, line-auto-mergeable, and conflicting edits before publish.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project": {"type": "string"}},
+        },
+    },
+    {
+        "name": "layerfs_smart_publish",
+        "description": "Line-level 3-way auto-merge publish of a LayerFS branch onto main (auto-merges disjoint line edits in the same file).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "branch": {"type": "string"},
+                "force": {"type": "boolean"},
+            },
+        },
+    },
 ]
 
 
@@ -344,6 +380,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
     env_branch = os.environ.get("LAYERFS_BRANCH", "")
     env_team = os.environ.get("ORCA_TEAM", "")
     env_agent = os.environ.get("ORCA_AGENT", "agent")
+    env_session = os.environ.get("ORCA_SESSION", "")
     env_ws = os.environ.get("LAYERFS_WORKSPACE", os.getcwd())
 
     if name == "layerfs_status":
@@ -445,6 +482,26 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             from_branch=args.get("from_branch", env_branch),
             parent_session=env_session,
         )
+    if name == "layerfs_health":
+        from .maintenance import StoreMaintainer
+        return StoreMaintainer(orca.store).health_check()
+    if name == "layerfs_gc":
+        from .maintenance import StoreMaintainer
+        return StoreMaintainer(orca.store).run_gc(
+            dry_run=bool(args.get("dry_run", True)),
+            keep_history=bool(args.get("keep_history", True)),
+        )
+    if name == "layerfs_conflict_radar":
+        from .merge_engine import MergeEngine
+        return MergeEngine(orca.store).analyze_conflict_radar(args.get("project") or env_proj)
+    if name == "layerfs_smart_publish":
+        from .merge_engine import MergeEngine
+        return MergeEngine(orca.store).smart_publish(
+            args.get("project") or env_proj,
+            args.get("branch") or env_branch,
+            force=bool(args.get("force", False)),
+            author=env_agent,
+        )
 
     raise KeyError(f"unknown tool: {name}")
 
@@ -472,7 +529,7 @@ def serve_stdio() -> int:
                 result = {
                     "protocolVersion": params.get("protocolVersion") or "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "orca-hub", "version": "0.3.0"},
+                    "serverInfo": {"name": "orca-hub", "version": "0.7.0"},
                     "instructions": (
                         "Unified Orca × LayerFS-Arrow MCP hub: use layerfs_* for zero-copy checkpoints/publish, "
                         "orca_board_* for DAG task coordination with seen_cursor freshness gate, orca_bus_* for "

@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shlex
+import subprocess
 import sys
 from typing import Any
 
+from .agentenv import AGENT_ENV_SPECS, inspect_agent_auth
+from .maintenance import StoreMaintainer
+from .merge_engine import MergeEngine
 from .orchestrator import OrcaOrchestrator
+from .user_ui import build_doctor_report, render_doctor, render_overview
 
 
 def _out(obj: Any) -> None:
@@ -15,11 +22,33 @@ def _out(obj: Any) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    default_project = os.environ.get("LAYERFS_PROJECT", "")
+    default_branch = os.environ.get("LAYERFS_BRANCH", "")
+    default_team = os.environ.get("ORCA_TEAM", "")
     parser = argparse.ArgumentParser(
         prog="orca-hub",
         description="Orca × LayerFS-Arrow: High-performance multi-agent orchestrator & columnar layered filesystem",
+        epilog=(
+            "Quick start: orca-hub overview | orca-hub doctor | orca-hub dispatch --help\n"
+            "Inside an agent session, diff/checkpoint/publish/revert default to "
+            "LAYERFS_PROJECT and LAYERFS_BRANCH."
+        ),
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    # Human-friendly read-only views (JSON remains available for automation).
+    p_overview = sub.add_parser("overview", help="Terminal dashboard with sessions, storage, DAG, and next actions")
+    p_overview.add_argument("--project", default=default_project)
+    p_overview.add_argument("--branch", default=default_branch)
+    p_overview.add_argument("--json", action="store_true", help="Emit the stable HUD JSON payload")
+
+    p_doctor = sub.add_parser("doctor", help="Check runtime, storage, sessions, and compaction health")
+    p_doctor.add_argument("--project", default=default_project)
+    p_doctor.add_argument("--branch", default=default_branch)
+    p_doctor.add_argument("--json", action="store_true", help="Emit a machine-readable health report")
+
+    p_login = sub.add_parser("login", help="Run the official interactive login flow for a coding agent")
+    p_login.add_argument("agent", help="Agent key: claude, codex, kimi, agy, opencode, cursor-agent, pi, mcode, grok")
 
     # HUD / status
     p_hud = sub.add_parser("hud", help="Fast unified JSON snapshot for Orca widget")
@@ -31,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     # Spawn single agent
     p_spawn = sub.add_parser("spawn", help="Launch an agent in an isolated LayerFS branch + tmux session")
     p_spawn.add_argument("--agent", required=True, help="Agent key: claude, codex, kimi, agy, opencode, cursor-agent, pi, mcode, grok, bash")
-    p_spawn.add_argument("--project", default="", help="LayerFS project name")
+    p_spawn.add_argument("--project", default=default_project, help="LayerFS project name (defaults to LAYERFS_PROJECT)")
     p_spawn.add_argument("--branch", default="", help="Branch name (auto-forked if omitted)")
     p_spawn.add_argument("--from", dest="from_branch", default="main")
     p_spawn.add_argument("--task", default="", help="Initial prompt / task")
@@ -43,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ws = sub.add_parser("worker-start", help="Orca-style agent-spawns-agent worker launcher with parent callback")
     p_ws.add_argument("--agent", default="auto", help="Target subscribed agent key or 'auto'")
     p_ws.add_argument("--spec", required=True, help="Task specification for the child worker")
-    p_ws.add_argument("--project", default="")
+    p_ws.add_argument("--project", default=default_project)
     p_ws.add_argument("--from", dest="from_branch", default="")
     p_ws.add_argument("--parent", default="", help="Parent session/agent to report back to")
     p_ws.add_argument("--allow-unauth", action="store_true")
@@ -51,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     # Parallel multi-agent fanout
     p_fan = sub.add_parser("fanout", help="Launch multiple agents simultaneously with the same task")
     p_fan.add_argument("--agents", required=True, help="Comma-separated agents, e.g. claude,codex,kimi")
-    p_fan.add_argument("--project", default="", help="LayerFS project name")
+    p_fan.add_argument("--project", default=default_project, help="LayerFS project name (defaults to LAYERFS_PROJECT)")
     p_fan.add_argument("--from", dest="from_branch", default="main")
     p_fan.add_argument("--task", default="", help="Shared task / prompt for all launched agents")
     p_fan.add_argument("--cwd", default="", help="Working directory when not using a LayerFS project")
@@ -60,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     p_disp = sub.add_parser("dispatch", help="Auto-split a goal into a DAG Task Board and launch Wave 1 (or --plan-only)")
     p_disp.add_argument("--goal", required=True, help="High-level goal to decompose across agents")
     p_disp.add_argument("--agents", required=True, help="Comma-separated agents, e.g. claude,codex,kimi")
-    p_disp.add_argument("--project", default="", help="LayerFS project name")
+    p_disp.add_argument("--project", default=default_project, help="LayerFS project name (defaults to LAYERFS_PROJECT)")
     p_disp.add_argument("--from", dest="from_branch", default="main")
     p_disp.add_argument("--planner", default="fast", help="fast (default <1ms) | agy | claude | codex")
     p_disp.add_argument("--plan-only", action="store_true", help="Create DAG plan on board without launching yet")
@@ -68,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # DAG Task Board controls
     p_board = sub.add_parser("board", help="Show active DAG Task Board and seen_cursor")
-    p_board.add_argument("--team", default="")
+    p_board.add_argument("--team", default=default_team, help="Team id (defaults to ORCA_TEAM)")
 
     p_start_team = sub.add_parser("start-team", help="Start ready wave tasks of a planned team")
     p_start_team.add_argument("team_id")
@@ -169,48 +198,48 @@ def main(argv: list[str] | None = None) -> int:
     p_fork.add_argument("--from-commit", default="")
     p_fork.add_argument("--no-materialize", action="store_true")
 
-    p_cp = sub.add_parser("checkpoint", help="Checkpoint a LayerFS branch workspace")
-    p_cp.add_argument("project")
-    p_cp.add_argument("branch")
+    p_cp = sub.add_parser("checkpoint", help="Checkpoint a LayerFS branch workspace (context-aware)")
+    p_cp.add_argument("project", nargs="?", default=default_project)
+    p_cp.add_argument("branch", nargs="?", default=default_branch)
     p_cp.add_argument("-m", "--message", default="checkpoint")
     p_cp.add_argument("--author", default="user")
 
-    p_diff = sub.add_parser("diff", help="Diff a LayerFS branch workspace against head")
-    p_diff.add_argument("project")
-    p_diff.add_argument("branch")
+    p_diff = sub.add_parser("diff", help="Diff a LayerFS branch workspace against head (context-aware)")
+    p_diff.add_argument("project", nargs="?", default=default_project)
+    p_diff.add_argument("branch", nargs="?", default=default_branch)
 
-    p_pub = sub.add_parser("publish", help="3-way conflict-checked publish of branch onto main")
-    p_pub.add_argument("project")
-    p_pub.add_argument("branch")
+    p_pub = sub.add_parser("publish", help="3-way conflict-checked publish of branch onto main (context-aware)")
+    p_pub.add_argument("project", nargs="?", default=default_project)
+    p_pub.add_argument("branch", nargs="?", default=default_branch)
     p_pub.add_argument("--force", action="store_true")
     p_pub.add_argument("--no-sync", action="store_true")
 
-    p_rew = sub.add_parser("rewind", help="Rewind a branch to an earlier commit")
-    p_rew.add_argument("project")
-    p_rew.add_argument("branch")
+    p_rew = sub.add_parser("rewind", help="Rewind a branch to an earlier commit (context-aware)")
+    p_rew.add_argument("project", nargs="?", default=default_project)
+    p_rew.add_argument("branch", nargs="?", default=default_branch)
     p_rew.add_argument("commit")
 
     p_rev = sub.add_parser("revert", help="Smart revert: rewind to commit, discard dirty edits, or step back 1 commit")
-    p_rev.add_argument("project")
-    p_rev.add_argument("branch")
+    p_rev.add_argument("project", nargs="?", default=default_project)
+    p_rev.add_argument("branch", nargs="?", default=default_branch)
     p_rev.add_argument("commit", nargs="?", default="")
 
     p_app = sub.add_parser("append", help="Append follow-up prompt to a worktree branch (wakes/resumes if stopped)")
-    p_app.add_argument("project")
-    p_app.add_argument("branch")
+    p_app.add_argument("project", nargs="?", default=default_project)
+    p_app.add_argument("branch", nargs="?", default=default_branch)
     p_app.add_argument("prompt")
     p_app.add_argument("--agent", default="")
 
     p_res = sub.add_parser("resume", help="Ensure a live agent session is running on an existing worktree branch")
-    p_res.add_argument("project")
-    p_res.add_argument("branch")
+    p_res.add_argument("project", nargs="?", default=default_project)
+    p_res.add_argument("branch", nargs="?", default=default_branch)
     p_res.add_argument("--agent", default="")
 
     p_gr = sub.add_parser("graph", help="Output live Worktree Trajectory Graph JSON")
-    p_gr.add_argument("--project", default="")
+    p_gr.add_argument("--project", default=default_project)
 
-    p_hist = sub.add_parser("history", help="Show commit history from Apache Parquet ledger")
-    p_hist.add_argument("--project", default=None)
+    p_hist = sub.add_parser("history", help="Show commit history from Apache Arrow/Parquet ledger")
+    p_hist.add_argument("--project", default=default_project or None)
     p_hist.add_argument("--branch", default=None)
     p_hist.add_argument("--limit", type=int, default=20)
 
@@ -222,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sql.add_argument("--limit", type=int, default=100)
 
     p_idx = sub.add_parser("index", help="Build mmap Arrow Feather trigram + Bloom search index")
-    p_idx.add_argument("--project", default="")
+    p_idx.add_argument("--project", default=default_project)
 
     p_src = sub.add_parser("search", help="Sub-5ms Arrow trigram + Bloom search across code and bus")
     p_src.add_argument("query")
@@ -238,8 +267,8 @@ def main(argv: list[str] | None = None) -> int:
     p_reap.add_argument("--all-idle", action="store_true")
 
     p_hv = sub.add_parser("history-view", help="Unified Coder Ledger: commits, live+archived sessions, cache history & bus")
-    p_hv.add_argument("--project", default="")
-    p_hv.add_argument("--branch", default="")
+    p_hv.add_argument("--project", default=default_project)
+    p_hv.add_argument("--branch", default=default_branch)
     p_hv.add_argument("--limit", type=int, default=25)
 
     p_wf = sub.add_parser("work-from", help="Fork a fresh worktree & launch agent from ANY commit, branch, or archived session")
@@ -250,11 +279,63 @@ def main(argv: list[str] | None = None) -> int:
     p_wf.add_argument("--task", default="")
     p_wf.add_argument("--dry-run", action="store_true")
 
+    # Store Maintenance & Line-Level 3-Way Merge Engine (v0.7)
+    sub.add_parser("health", help="Audit LayerFS refs, Arrow manifests, packfile bounds, delta chains & WAL")
+
+    p_gc = sub.add_parser("gc", help="Crash-safe physical packfile compaction & orphan blob/manifest GC")
+    p_gc.add_argument("--dry-run", action="store_true", help="Plan GC without mutating packfiles")
+    p_gc.add_argument("--prune-history", action="store_true", help="Keep only active branch head & base commits")
+
+    p_delb = sub.add_parser("delete-branch", help="Safely delete a non-main LayerFS branch ref and workspace")
+    p_delb.add_argument("project")
+    p_delb.add_argument("branch")
+    p_delb.add_argument("--force", action="store_true", help="Delete even if an active tmux session uses this branch")
+
+    p_dc = sub.add_parser("diff-commits", help="Diff two LayerFS commits with line-level stats")
+    p_dc.add_argument("commit_a")
+    p_dc.add_argument("commit_b")
+    p_dc.add_argument("--patch", action="store_true")
+
+    p_rad = sub.add_parser("conflict-radar", help="Predict branch-vs-main & cross-branch file/line conflicts before publish")
+    p_rad.add_argument("project", nargs="?", default=default_project)
+
+    p_sp = sub.add_parser("smart-publish", help="Line-level 3-way auto-merge publish of branch onto main (context-aware)")
+    p_sp.add_argument("project", nargs="?", default=default_project)
+    p_sp.add_argument("branch", nargs="?", default=default_branch)
+    p_sp.add_argument("--force", action="store_true")
+    p_sp.add_argument("--no-sync", action="store_true")
+
     args = parser.parse_args(argv)
     orca = OrcaOrchestrator()
 
     try:
-        if args.cmd == "hud":
+        if args.cmd == "overview":
+            snapshot = orca.hud()
+            if args.json:
+                _out(snapshot)
+            else:
+                print(render_overview(snapshot, project=args.project, branch=args.branch))
+        elif args.cmd == "doctor":
+            report = build_doctor_report(orca, project=args.project, branch=args.branch)
+            if args.json:
+                _out(report)
+            else:
+                print(render_doctor(report))
+            return 0 if report["ok"] else 1
+        elif args.cmd == "login":
+            spec = AGENT_ENV_SPECS.get(args.agent)
+            if not spec:
+                _out({"ok": False, "error": f"Unknown agent '{args.agent}'", "supported": sorted(AGENT_ENV_SPECS)})
+                return 1
+            auth = inspect_agent_auth(args.agent)
+            if auth["authenticated"]:
+                print(f"[orca-hub] {args.agent} is already authenticated ({auth['auth_kind']}: {auth['source']}).")
+                return 0
+            login_cmd = spec.get("login_cmd", f"{args.agent} login")
+            print(f"[orca-hub] Launching official login flow: {login_cmd}")
+            res = subprocess.run(shlex.split(login_cmd))
+            return int(res.returncode)
+        elif args.cmd == "hud":
             _out(orca.hud(log_telemetry=args.telemetry))
         elif args.cmd == "list":
             _out(orca.list_sessions(include_dirty=not args.no_dirty))
@@ -403,6 +484,31 @@ def main(argv: list[str] | None = None) -> int:
                 new_branch=args.branch,
                 task=args.task,
                 dry_run=args.dry_run,
+            ))
+        elif args.cmd == "health":
+            res = StoreMaintainer(orca.store).health_check()
+            _out(res)
+            return 0 if res["ok"] else 1
+        elif args.cmd == "gc":
+            _out(StoreMaintainer(orca.store).run_gc(dry_run=args.dry_run, keep_history=not args.prune_history))
+        elif args.cmd == "delete-branch":
+            sessions = orca.list_sessions(include_dirty=False)
+            _out(StoreMaintainer(orca.store).delete_branch(
+                args.project,
+                args.branch,
+                force=args.force,
+                active_sessions=sessions,
+            ))
+        elif args.cmd == "diff-commits":
+            _out(MergeEngine(orca.store).diff_commits(args.commit_a, args.commit_b, include_patch=args.patch))
+        elif args.cmd == "conflict-radar":
+            _out(MergeEngine(orca.store).analyze_conflict_radar(args.project))
+        elif args.cmd == "smart-publish":
+            _out(MergeEngine(orca.store).smart_publish(
+                args.project,
+                args.branch,
+                force=args.force,
+                sync_source=not args.no_sync,
             ))
         return 0
     except Exception as exc:

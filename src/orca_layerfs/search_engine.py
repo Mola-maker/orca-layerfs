@@ -282,6 +282,8 @@ class DataFusionEngine:
         self.home = Path(store_home)
 
     def _read_ipc_frames(self, path: Path) -> list[pa.Table]:
+        from .bus import BUS_MSG_MAGIC, _bus_schema
+
         if not path.exists() or path.stat().st_size == 0:
             return []
         data = path.read_bytes()
@@ -293,8 +295,13 @@ class DataFusionEngine:
             if pos + flen > len(data):
                 break
             try:
-                with ipc.open_stream(pa.py_buffer(memoryview(data)[pos : pos + flen])) as reader:
-                    out.append(reader.read_all())
+                buf = pa.py_buffer(memoryview(data)[pos : pos + flen])
+                if bytes(buf[: len(BUS_MSG_MAGIC)]) == BUS_MSG_MAGIC:
+                    msg = ipc.read_message(buf[len(BUS_MSG_MAGIC) :])
+                    out.append(pa.Table.from_batches([ipc.read_record_batch(msg, _bus_schema())]))
+                else:
+                    with ipc.open_stream(buf) as reader:
+                        out.append(reader.read_all())
             except Exception:
                 pass
             pos += flen
@@ -307,8 +314,16 @@ class DataFusionEngine:
         ctx = df.SessionContext()
 
         commits_pq = self.home / "commits/commits.parquet"
+        commit_log = self.home / "commits/ledger.arrowlog"
+        commit_tables: list[pa.Table] = []
         if commits_pq.exists():
-            ctx.register_parquet("commits", str(commits_pq))
+            commit_tables.append(pq.read_table(str(commits_pq)))
+        if commit_log.exists():
+            from .arrow_store import ArrowLayerFS
+
+            commit_tables.append(ArrowLayerFS(self.home)._read_commit_log())
+        if commit_tables:
+            ctx.register_record_batches("commits", [pa.concat_tables(commit_tables).to_batches()])
 
         blobs_arrow = self.home / "index/blobs.arrow"
         if blobs_arrow.exists():
@@ -326,6 +341,8 @@ class DataFusionEngine:
         shards_dir = self.home / "bus/shards"
         if shards_dir.is_dir():
             for sp in sorted(shards_dir.glob("*.arrowlog")):
+                bus_tables.extend(self._read_ipc_frames(sp))
+            for sp in sorted(shards_dir.glob("*.sealed")):
                 bus_tables.extend(self._read_ipc_frames(sp))
         if bus_tables:
             unified_bus = pa.concat_tables(bus_tables, promote_options="default")

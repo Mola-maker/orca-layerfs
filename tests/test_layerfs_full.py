@@ -359,6 +359,158 @@ class TestLayerFSFullMatrix(unittest.TestCase):
             self.assertEqual(ws_res["parent"], "orca-parent-pi")
             m_sp.assert_called_once()
 
+    # 9. StoreMaintainer: health_check, delete_branch, crash-safe physical packfile GC preserving delta chains
+    def test_09_store_maintenance_health_gc_and_delta_safety(self) -> None:
+        from orca_layerfs.maintenance import StoreMaintainer
+
+        # Seed a larger file so delta encoding triggers on edit
+        base_lines = "\n".join(f"def fn_{i}(x): return x + {i}  # shared code line" for i in range(300)) + "\n"
+        (self.repo / "src" / "big.py").write_text(base_lines, encoding="utf-8")
+        self.fs.init_project("proj", self.repo)
+
+        # Branch A: creates a 1-line delta blob against main's big.py (kept!)
+        fa = self.fs.fork_branch("proj", "keep-delta")
+        wsa = Path(fa["workspace"])
+        edited_a = base_lines.replace("def fn_150(x): return x + 150", "def fn_150(x): return x + 9999")
+        (wsa / "src" / "big.py").write_text(edited_a, encoding="utf-8")
+        self.fs.checkpoint("proj", "keep-delta", message="delta edit")
+
+        # Branch B: writes an unrelated large orphan blob, then gets deleted
+        fb = self.fs.fork_branch("proj", "temp-trash")
+        wsb = Path(fb["workspace"])
+        (wsb / "src" / "junk.bin").write_bytes(os.urandom(32768))
+        self.fs.checkpoint("proj", "temp-trash", message="junk blob")
+
+        maint = StoreMaintainer(self.fs)
+        hc0 = maint.health_check()
+        self.assertTrue(hc0["ok"], hc0)
+        self.assertEqual(hc0["branches"], 3)
+
+        # Active session blocks delete_branch unless force=True
+        blocked = maint.delete_branch(
+            "proj", "temp-trash", force=False,
+            active_sessions=[{"id": "orca-s1", "project": "proj", "branch": "temp-trash"}],
+        )
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(blocked["error"], "branch_in_use")
+
+        # Delete temp-trash cleanly
+        deleted = maint.delete_branch("proj", "temp-trash")
+        self.assertTrue(deleted["ok"])
+        self.assertTrue(deleted["removed_workspace"])
+        self.assertFalse(wsb.exists())
+
+        # Plan GC -> identifies temp-trash orphan manifest & junk.bin blob (>25KB)
+        plan = maint.plan_gc(keep_history=True)
+        self.assertTrue(plan["ok"])
+        self.assertGreaterEqual(len(plan["orphan_manifests"]), 1)
+        self.assertGreaterEqual(plan["orphan_blobs"], 1)
+        self.assertGreater(plan["reclaimable_blob_bytes"], 20000)
+
+        # Run physical packfile GC
+        res = maint.run_gc(dry_run=False, keep_history=True)
+        self.assertTrue(res["ok"])
+        self.assertGreater(res["reclaimed_bytes"], 20000)
+        self.assertLess(res["after_pack_bytes"], res["before_pack_bytes"])
+
+        # Post-GC health check & fresh materialize of delta branch must match byte-for-byte!
+        hc1 = maint.health_check()
+        self.assertTrue(hc1["ok"], hc1)
+        verify_fk = self.fs.fork_branch("proj", "verify-after-gc", from_branch="keep-delta")
+        self.assertEqual((Path(verify_fk["workspace"]) / "src" / "big.py").read_text(encoding="utf-8"), edited_a)
+
+    # 10. MergeEngine: line-level 3-way merge, diff_commits, conflict radar, and smart_publish
+    def test_10_line_level_3way_merge_radar_and_smart_publish(self) -> None:
+        from orca_layerfs.merge_engine import MergeEngine, three_way_merge_lines
+
+        base_txt = "line1\nline2\nline3\nline4\nline5\n"
+        main_txt = "LINE1_MAIN\nline2\nline3\nline4\nline5\n"
+        feat_ok = "line1\nline2\nline3\nline4\nLINE5_FEAT\n"
+        feat_bad = "LINE1_FEAT\nline2\nline3\nline4\nline5\n"
+
+        # Disjoint edits auto-merge cleanly
+        m_ok = three_way_merge_lines(base_txt, main_txt, feat_ok)
+        self.assertTrue(m_ok["ok"])
+        self.assertEqual(m_ok["merged"], "LINE1_MAIN\nline2\nline3\nline4\nLINE5_FEAT\n")
+        self.assertEqual(m_ok["auto_merged_hunks"], 2)
+
+        # Overlapping edits produce conflict markers & line ranges
+        m_bad = three_way_merge_lines(base_txt, main_txt, feat_bad)
+        self.assertFalse(m_bad["ok"])
+        self.assertEqual(len(m_bad["conflicts"]), 1)
+        self.assertIn("<<<<<<< main", m_bad["merged"])
+        self.assertIn(">>>>>>> branch", m_bad["merged"])
+
+        # End-to-end LayerFS smart_publish + conflict radar
+        (self.repo / "src" / "shared.py").write_text(base_txt, encoding="utf-8")
+        init = self.fs.init_project("proj", self.repo)
+        c0 = init["commit"]
+
+        f_a = self.fs.fork_branch("proj", "agent-a")
+        f_b = self.fs.fork_branch("proj", "agent-b")
+        f_c = self.fs.fork_branch("proj", "agent-c")
+
+        # agent-a edits line 1 and publishes to main
+        (Path(f_a["workspace"]) / "src" / "shared.py").write_text(main_txt, encoding="utf-8")
+        self.fs.publish("proj", "agent-a", sync_source=True)
+
+        # agent-b edits line 5 (disjoint!) and checkpoints
+        (Path(f_b["workspace"]) / "src" / "shared.py").write_text(feat_ok, encoding="utf-8")
+        cp_b = self.fs.checkpoint("proj", "agent-b", message="edit line 5")
+
+        # agent-c edits line 1 differently (true line conflict!) and checkpoints
+        (Path(f_c["workspace"]) / "src" / "shared.py").write_text(feat_bad, encoding="utf-8")
+        self.fs.checkpoint("proj", "agent-c", message="conflict line 1")
+
+        me = MergeEngine(self.fs)
+        # Commit diff stats
+        dc = me.diff_commits(c0, cp_b["commit"], include_patch=True)
+        self.assertTrue(dc["ok"])
+        self.assertIn("src/shared.py", dc["modified"])
+        self.assertEqual(dc["lines_added"], 1)
+        self.assertEqual(dc["lines_deleted"], 1)
+
+        # Conflict radar predicts agent-b is auto_mergeable while agent-c is conflict + cross-branch overlap
+        radar = me.analyze_conflict_radar("proj")
+        self.assertTrue(radar["ok"])
+        by_b = {b["branch"]: b for b in radar["branches"]}
+        self.assertEqual(by_b["agent-b"]["status"], "auto_mergeable")
+        self.assertEqual(by_b["agent-c"]["status"], "conflict")
+        self.assertTrue(any(o["path"] == "src/shared.py" for o in radar["cross_branch_overlaps"]))
+
+        # smart_publish auto-merges agent-b cleanly onto main!
+        sp_ok = me.smart_publish("proj", "agent-b", sync_source=True)
+        self.assertTrue(sp_ok["ok"], sp_ok)
+        self.assertEqual(sp_ok["auto_merged"], ["src/shared.py"])
+        self.assertEqual((self.repo / "src" / "shared.py").read_text(encoding="utf-8"), "LINE1_MAIN\nline2\nline3\nline4\nLINE5_FEAT\n")
+
+        # smart_publish refuses true overlapping line conflict on agent-c without force
+        sp_bad = me.smart_publish("proj", "agent-c", force=False)
+        self.assertFalse(sp_bad["ok"])
+        self.assertEqual(sp_bad["error"], "conflict")
+        self.assertIn("src/shared.py", sp_bad["conflicts"])
+
+    # 11. User UI (`overview`, `doctor`) & MCP 27-tool surface
+    def test_11_user_ui_overview_doctor_and_mcp_surface(self) -> None:
+        from orca_layerfs.mcp_server import TOOLS_SPEC
+        from orca_layerfs.user_ui import build_doctor_report, render_doctor, render_overview
+
+        self.assertGreaterEqual(len(TOOLS_SPEC), 27)
+        orca = OrcaOrchestrator(home=self.home)
+        orca.store.init_project("proj", self.repo)
+        orca.store.fork_branch("proj", "work")
+
+        snap = orca.hud()
+        txt = render_overview(snap, project="proj", branch="work")
+        self.assertIn("ORCA // OVERVIEW", txt)
+        self.assertIn("Context   proj/work", txt)
+        self.assertIn("LRU ", txt)
+
+        rep = build_doctor_report(orca, project="proj", branch="work")
+        self.assertIn("checks", rep)
+        doc_txt = render_doctor(rep)
+        self.assertIn("ORCA // DOCTOR", doc_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

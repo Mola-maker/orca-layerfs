@@ -368,6 +368,71 @@ class TestArrowLayerFS(unittest.TestCase):
         fk2 = self.fs.fork_branch("demo", "pi-verify", from_branch="pi-delta")
         self.assertEqual((Path(fk2["workspace"]) / "src" / "big_module.py").read_bytes(), edited_txt)
 
+    def test_commit_log_upgrade_torn_tail_and_bounded_cache(self) -> None:
+        # Simulate a pre-upgrade store with the legacy monolithic Parquet ledger.
+        import json
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from orca_layerfs.arrow_store import COMMIT_SCHEMA
+
+        legacy = pa.Table.from_pydict({k: [v] for k, v in {
+            "commit_id": "legacy123456", "parent_id": "", "project": "old",
+            "branch": "main", "author": "user", "message": "legacy",
+            "created_at_ms": 1, "file_count": 0, "logical_bytes": 10,
+            "added": 0, "modified": 0, "deleted": 0, "new_blob_bytes": 10,
+            "compressed_bytes": 5, "elapsed_ms": 1.0,
+        }.items()}, schema=COMMIT_SCHEMA)
+        pq.write_table(legacy, str(self.fs.commits_path), compression="zstd")
+        self.fs.init_project("demo", self.src_dir)
+        self.assertEqual(self.fs.summary()["commit_count"], 2)
+        demo_bytes = sum(p.stat().st_size for p in self.src_dir.rglob("*") if p.is_file())
+        self.assertEqual(self.fs.summary()["logical_bytes"], legacy["logical_bytes"].to_pylist()[0] + demo_bytes)
+        self.assertEqual(len(self.fs.history(limit=10)), 2)
+
+        # A crash can leave a partial final frame; prior commits stay readable.
+        with open(self.fs.commit_log_path, "ab") as f:
+            f.write(b"\xff\xff\xff\x7ftorn")
+        self.assertEqual(len(self.fs.history(limit=10)), 2)
+
+        # HUD cache remains bounded even after the old 200-commit cutoff.
+        for i in range(205):
+            self.fs._append_commit_row({
+                "commit_id": f"cache{i:06d}", "parent_id": "", "project": "demo",
+                "branch": "main", "author": "test", "message": "cache",
+                "created_at_ms": i + 2, "file_count": 0, "logical_bytes": 0,
+                "added": 0, "modified": 0, "deleted": 0, "new_blob_bytes": 0,
+                "compressed_bytes": 0, "elapsed_ms": 0.0,
+            })
+        cache = json.loads(self.fs.commits_cache_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(cache), 200)
+        self.assertEqual(cache[-1]["id"], "cache000204")
+        self.assertEqual(self.fs.summary()["commit_count"], 207)
+
+    def test_bus_cached_tail_survives_compaction_and_legacy_ipc(self) -> None:
+        import struct
+        import pyarrow as pa
+        import pyarrow.ipc as ipc
+
+        bus = ArrowMessageBus(self.store_home)
+        for i in range(700):
+            bus.post("pi", "all", f"m{i}", team_id="cache")
+        bus.compact()
+        bus.post("pi", "all", "after-compact", team_id="cache")
+        self.assertEqual(bus.recent_fast(1)[0]["body"], "after-compact")
+        self.assertEqual(len(bus.read_all(team_id="cache", limit=1000)), 701)
+
+        # Old length-prefixed IPC streams remain readable beside new messages.
+        batch = pa.RecordBatch.from_pydict({"msg_id": ["legacy"], "ts_ms": [1]}, schema=pa.schema([
+            pa.field("msg_id", pa.string()), pa.field("ts_ms", pa.int64()),
+        ]))
+        sink = pa.BufferOutputStream()
+        with ipc.new_stream(sink, batch.schema) as writer:
+            writer.write_batch(batch)
+        frame = sink.getvalue().to_pybytes()
+        (bus.shards_dir / "legacy.arrowlog").write_bytes(struct.pack("<I", len(frame)) + frame)
+        self.assertEqual(bus._decode_ipc_file(bus.shards_dir / "legacy.arrowlog")[0].num_rows, 1)
+        bus.close()
+
     def test_sharded_bus_payload_dedup_and_datafusion_search(self) -> None:
         self.fs.init_project("demo", self.src_dir)
         bus = ArrowMessageBus(self.store_home)

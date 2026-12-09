@@ -66,6 +66,7 @@ widget "orca hub" {
   let idleCnt = counts.idle ?? 0
   let totalCnt = counts.total ?? 0
   let activeProject = selProject != "" ? selProject : (len(projects) > 0 ? projects[0].name : "")
+  let canLaunch = len(picked) > 0 && trim(taskDraft) != ""
 
   // Smooth pixel animation: higher fps when agents are working, battery-saving when idle
   fps: modes.saver ? 4 : (workingCnt + askCnt > 0 ? 10 : 6)
@@ -956,8 +957,8 @@ widget "orca hub" {
                     if isReady {
                       picked = isSel ? picked.filter(x => x != a.key) : picked + [a.key]
                     } else {
-                      lastNotice = "${upper(a.label)}: no subscription — opening `${a.login_cmd ?? a.key}`"
-                      terminal("${a.login_cmd ?? a.key}; exec bash")
+                      lastNotice = "${upper(a.label)}: no subscription — opening `orca-hub login ${a.key}`"
+                      terminal("orca-hub login ${sh(a.key)}; exec bash")
                     }
                   }
                   Column {
@@ -1174,12 +1175,12 @@ widget "orca hub" {
                   Box {
                     fill: width
                     padding: 13
-                    background: len(picked) > 0 ? accent : alpha(background, 0.7)
+                    background: canLaunch ? accent : alpha(background, 0.7)
                     border: 2
-                    borderColor: len(picked) > 0 ? bright_foreground : border
+                    borderColor: canLaunch ? bright_foreground : border
                     radius: 0
                     onTap: {
-                      if len(picked) > 0 {
+                      if canLaunch {
                         let projArg = selProject == "-" ? "" : activeProject
                         if launchMode == "dispatch" && trim(taskDraft) != "" {
                           if runStyle == "plan_only" || contains(taskDraft, "/plan") {
@@ -1200,10 +1201,10 @@ widget "orca hub" {
                       }
                     }
                     Text {
-                      text: len(picked) > 0 ? (launchMode == "dispatch" ? (runStyle == "plan_only" || contains(taskDraft, "/plan") ? "[ >> PLAN DAG ON BOARD (${len(picked)}) ]" : "[ >> AUTO-DISPATCH TO ${len(picked)} AGENTS ]") : "[ >> FAN-OUT TO ${len(picked)} AGENTS ]") : "SELECT AT LEAST ONE AGENT"
+                      text: !canLaunch ? (len(picked) > 0 ? "ENTER A GOAL OR TASK" : "SELECT AT LEAST ONE AGENT") : (launchMode == "dispatch" ? (runStyle == "plan_only" || contains(taskDraft, "/plan") ? "[ >> PLAN DAG ON BOARD (${len(picked)}) ]" : "[ >> AUTO-DISPATCH TO ${len(picked)} AGENTS ]") : "[ >> FAN-OUT TO ${len(picked)} AGENTS ]")
                       font: pixelBold
                       fontSize: 10
-                      color: len(picked) > 0 ? background : muted
+                      color: canLaunch ? background : muted
                       align: center
                       maxLines: 1
                     }
@@ -1869,6 +1870,29 @@ widget "orca hub" {
                   }
                 }
                 Text { text: "Logical: ${fmtBytes(lfs.logical_bytes ?? 0)}  |  ZSTD Pack: ${fmtBytes(lfs.stored_bytes ?? 0)}  |  PyArrow ${lfs.arrow_version ?? "26"} + DataFusion 55"; font: mono; fontSize: 10; color: muted }
+                Row {
+                  gap: 6
+                  Box {
+                    weight: 1
+                    padding: [7, 4]
+                    background: alpha(accent, 0.18)
+                    border: 1
+                    borderColor: alpha(accent, 0.6)
+                    radius: 0
+                    onTap: terminal("orca-hub overview; exec bash")
+                    Text { text: "TERMINAL OVERVIEW"; font: pixelBold; fontSize: 8; color: accent; align: center }
+                  }
+                  Box {
+                    weight: 1
+                    padding: [7, 4]
+                    background: alpha(green, 0.16)
+                    border: 1
+                    borderColor: alpha(green, 0.55)
+                    radius: 0
+                    onTap: terminal("orca-hub doctor; exec bash")
+                    Text { text: "RUN DOCTOR"; font: pixelBold; fontSize: 8; color: green; align: center }
+                  }
+                }
               }
             }
 

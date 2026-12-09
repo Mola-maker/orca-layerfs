@@ -32,6 +32,7 @@ from typing import Any
 
 import pyarrow as pa
 import pyarrow.feather as feather
+import pyarrow.ipc as ipc
 import pyarrow.parquet as pq
 import zstandard as zstd
 
@@ -305,6 +306,8 @@ class ArrowLayerFS:
         self.commits_cache_path = self.home / "commits_cache.json"
         self.blob_index_path = self.index_dir / "blobs.arrow"
         self.commits_path = self.commits_dir / "commits.parquet"
+        self.commit_log_path = self.commits_dir / "ledger.arrowlog"
+        self.commit_totals_path = self.commits_dir / "totals.json"
         self.zdict_path = self.blobs_dir / "code.zdict"
         self.lock_path = self.home / "store.lock"
         self._zdict_obj: zstd.ZstdCompressionDict | None = None
@@ -608,40 +611,102 @@ class ArrowLayerFS:
         return raw_total, comp_total
 
     def _append_commit_row(self, row: dict[str, Any]) -> None:
+        """O(1) append-only Arrow IPC commit log with torn-tail recovery (zero O(N^2) Parquet rewrites)."""
         new_tbl = pa.Table.from_pydict({k: [v] for k, v in row.items()}, schema=COMMIT_SCHEMA)
-        if self.commits_path.exists():
-            old_tbl = pq.read_table(str(self.commits_path))
-            tbl = pa.concat_tables([old_tbl, new_tbl])
-        else:
-            tbl = new_tbl
-        _atomic_write_parquet(self.commits_path, tbl)
-        self._refresh_commits_cache(tbl)
+        batch = new_tbl.to_batches()[0]
+        frame = batch.serialize().to_pybytes()
+        totals = self._read_commit_totals()
+        valid_bytes = int(totals.get("log_bytes", -1))
+        actual_bytes = self.commit_log_path.stat().st_size if self.commit_log_path.exists() else 0
+        if valid_bytes >= 0 and actual_bytes != valid_bytes:
+            with open(self.commit_log_path, "r+b") as f:
+                f.truncate(valid_bytes)
+        with open(self.commit_log_path, "ab") as f:
+            f.write(struct.pack("<I", len(frame)))
+            f.write(frame)
+        totals["commit_count"] += 1
+        totals["logical_bytes"] += int(row["logical_bytes"])
+        totals["log_bytes"] = self.commit_log_path.stat().st_size
+        _atomic_write_bytes(self.commit_totals_path, json.dumps(totals).encode("utf-8"))
+        self._refresh_commits_cache(row)
 
-    def _refresh_commits_cache(self, tbl: pa.Table | None = None) -> None:
-        if tbl is None:
-            if not self.commits_path.exists():
-                return
-            tbl = pq.read_table(str(self.commits_path))
-        rows = tbl.to_pylist()
-        rows.sort(key=lambda r: r["created_at_ms"])
-        # Keep up to last 200 commits in lightweight JSON cache for sub-ms HUD trajectory graph
-        compact = [
-            {
-                "id": r["commit_id"],
-                "parent": r["parent_id"],
-                "project": r["project"],
-                "branch": r["branch"],
-                "author": r["author"],
-                "msg": r["message"][:72],
-                "ts_ms": r["created_at_ms"],
-                "time": time.strftime("%H:%M:%S", time.localtime(r["created_at_ms"] / 1000.0)),
-                "added": r["added"],
-                "modified": r["modified"],
-                "deleted": r["deleted"],
-            }
-            for r in rows[-200:]
-        ]
-        _atomic_write_bytes(self.commits_cache_path, json.dumps(compact, ensure_ascii=False).encode("utf-8"))
+    def _read_commit_totals(self) -> dict[str, int]:
+        """O(1) counters for HUD/summary, seeded from legacy Parquet on upgrade."""
+        actual_bytes = self.commit_log_path.stat().st_size if self.commit_log_path.exists() else 0
+        if self.commit_totals_path.exists():
+            try:
+                data = json.loads(self.commit_totals_path.read_text(encoding="utf-8"))
+                if int(data.get("log_bytes", -1)) == actual_bytes:
+                    return {
+                        "commit_count": int(data["commit_count"]),
+                        "logical_bytes": int(data["logical_bytes"]),
+                        "log_bytes": actual_bytes,
+                    }
+            except Exception:
+                pass
+        count = 0
+        logical = 0
+        if self.commits_path.exists():
+            legacy = pq.read_table(str(self.commits_path), columns=["logical_bytes"])
+            count += legacy.num_rows
+            if legacy.num_rows:
+                logical += int(pa.compute.sum(legacy["logical_bytes"]).as_py() or 0)
+        if self.commit_log_path.exists():
+            tbl, valid_bytes = self._decode_commit_log(self.commit_log_path.read_bytes())
+            count += tbl.num_rows
+            if tbl.num_rows:
+                logical += int(pa.compute.sum(tbl["logical_bytes"]).as_py() or 0)
+        else:
+            valid_bytes = 0
+        return {"commit_count": count, "logical_bytes": logical, "log_bytes": valid_bytes}
+
+    def _read_commit_log(self) -> pa.Table:
+        if not self.commit_log_path.exists():
+            return pa.Table.from_batches([], schema=COMMIT_SCHEMA)
+        return self._decode_commit_log(self.commit_log_path.read_bytes())[0]
+
+    @staticmethod
+    def _decode_commit_log(data: bytes) -> tuple[pa.Table, int]:
+        pos = 0
+        batches = []
+        while pos + 4 <= len(data):
+            (flen,) = struct.unpack_from("<I", data, pos)
+            pos += 4
+            if pos + flen > len(data):
+                break
+            try:
+                msg = ipc.read_message(pa.py_buffer(memoryview(data)[pos : pos + flen]))
+                batches.append(ipc.read_record_batch(msg, COMMIT_SCHEMA))
+            except Exception:
+                break
+            pos += flen
+        return pa.Table.from_batches(batches, schema=COMMIT_SCHEMA), pos
+
+    def _refresh_commits_cache(self, row: dict[str, Any] | None = None) -> None:
+        """Maintain bounded 200-commit HUD JSON cache incrementally (O(1) per commit)."""
+        cached: list[dict[str, Any]] = []
+        if self.commits_cache_path.exists():
+            try:
+                data = json.loads(self.commits_cache_path.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    cached = data[-199:]
+            except (OSError, ValueError):
+                pass
+        if row is not None:
+            cached.append({
+                "id": row["commit_id"],
+                "parent": row["parent_id"],
+                "project": row["project"],
+                "branch": row["branch"],
+                "author": row["author"],
+                "msg": row["message"][:72],
+                "ts_ms": row["created_at_ms"],
+                "time": time.strftime("%H:%M:%S", time.localtime(row["created_at_ms"] / 1000.0)),
+                "added": row["added"],
+                "modified": row["modified"],
+                "deleted": row["deleted"],
+            })
+        _atomic_write_bytes(self.commits_cache_path, json.dumps(cached[-200:], ensure_ascii=False).encode("utf-8"))
 
     def _workspace_dir(self, project: str, branch: str) -> Path:
         return self.workspaces_dir / _slug(project) / _slug(branch)
@@ -1239,9 +1304,14 @@ class ArrowLayerFS:
         return res
 
     def history(self, project: str | None = None, branch: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
-        if not self.commits_path.exists():
+        tables = []
+        if self.commits_path.exists():
+            tables.append(pq.read_table(str(self.commits_path)))
+        if self.commit_log_path.exists():
+            tables.append(self._read_commit_log())
+        if not tables:
             return []
-        tbl = pq.read_table(str(self.commits_path))
+        tbl = pa.concat_tables(tables)
         rows = tbl.to_pylist()
         if project:
             rows = [r for r in rows if r["project"] == project]
@@ -1273,13 +1343,9 @@ class ArrowLayerFS:
                 "branch_count": len(branches_out),
             })
 
-        commit_count = 0
-        logical_total = 0
-        if self.commits_path.exists():
-            ctbl = pq.read_table(str(self.commits_path), columns=["logical_bytes"])
-            commit_count = ctbl.num_rows
-            if commit_count > 0:
-                logical_total = int(pa.compute.sum(ctbl["logical_bytes"]).as_py() or 0)
+        totals = self._read_commit_totals()
+        commit_count = totals["commit_count"]
+        logical_total = totals["logical_bytes"]
 
         pack_bytes = sum(p.stat().st_size for p in self.blobs_dir.glob("pack-*.zst"))
         unique_blobs = 0
